@@ -1,6 +1,6 @@
 # StockBoy – status & plan
 
-## What exists (`StockBoy.jsx`, v0.4)
+## What exists (`StockBoy.jsx`, v0.5)
 | Step | Status |
 |---|---|
 | 1 Precomp (HD/4K) | Working (untested in AE) |
@@ -38,6 +38,18 @@ filename-detection logic tested in Node. **First task: smoke-test in AE.**
    - PREVIEW / LICENSED / UNKNOWN status (only PREVIEW/UNKNOWN is knowable from a filename)
 5. 03's TODO: expand the Footage Comps folder (AE scripting can't expand folders; new precomps are now selected instead).
 
+## Links (v0.5)
+Each report row gets a link plus a confidence label, best first:
+1. **metadata** - a provider URL found inside the clip's embedded XMP (read-only, via AdobeXMPScript). Also supplies provider, asset ID and title when the filename is generic.
+2. **direct** - built from the asset ID. Only Shutterstock (`/video/clip-{id}`) is backed by the site's own API docs. **direct?** = pattern is a guess (Pond5, VideoHive).
+3. **search** - the site's search URL with the asset ID, or title/filename keywords if there's no ID (Adobe Stock, Alamy, iStock, Getty, Storyblocks, Pond5).
+4. **web search** - a Google `site:` search, for providers with no known search URL (Artlist, MotionArray, Envato, Artgrid, Filmsupply, PremiumBeat).
+"Open Links" button in the report window opens them all in the browser (asks first if more than 5). URLs from metadata are validated before they touch the shell.
+Everything is driven by the `PROVIDERS` table, so correcting a pattern is a one-line change.
+**Not verified:** every site returned HTTP 403 to automated requests from the dev environment, so no pattern except Shutterstock's has been confirmed. Needs a manual pass in a browser.
+Metadata caveats: only XMP is read (not MP4 atoms/EXIF-style tags); many preview files carry none, and some containers can't be opened by XMPFile. Worth checking what real previews from each site contain; that decides how much more to build on it.
+Ideas: official APIs (Shutterstock and Adobe Stock both have search-by-ID APIs, needing the user's own key), a "fetch exact link" pass using them, filename-pattern table per provider once real preview names are collected.
+
 ## Open questions / risks
 - Purchase URL patterns are carried over from the draft and **unverified**; Shutterstock/Adobe/Alamy formats in particular may differ.
 - Original precomp step doesn't swap comp layers to the new precomps. Is that intended (precomps are just swap targets) or should layers in the active comp be replaced?
@@ -46,7 +58,7 @@ filename-detection logic tested in Node. **First task: smoke-test in AE.**
 ## Next steps
 **Phase 0 – verify (small)**
 - Smoke-test each button in AE with the `BeanStock/Stock Test.aep` project and a few dummy previews.
-- Verify purchase URLs; fix patterns.
+- **Verify purchase URLs** (see Links below): click-test one real clip per provider and fix the table at the top of `StockBoy.jsx`.
 
 **Phase 1 – data model (before swap)**
 - One `scanProject()` returning `[{item, footage, path, provider, assetId, status, usedIn[]}]`;

@@ -10,31 +10,49 @@
 
 (function (thisObj) {
 
-    var VERSION = "0.4";
+    var VERSION = "0.5";
     var TAG_SEPARATOR = " - ";
 
     // =====================================================================
-    //  PROVIDERS  (single source of truth: dropdown, detection, tag stripping)
-    //  idPattern: null  -> detect provider only, no stable ID/URL
-    //  url: {id} is replaced with the asset ID (patterns carried over from
-    //       earlier drafts; not yet verified against the live sites)
+    //  PROVIDERS  (single source of truth: dropdown, detection, tag stripping, links)
+    //
+    //  keys       lowercase fragments that identify the provider in a filename
+    //  idPattern  "digits" (longest digit run, 6+) | "alnum" | none
+    //  direct     URL straight to the item; {id} = asset ID
+    //  directOk   true only where the pattern is backed by the site's own docs
+    //  search     site search URL; {q} = asset ID or keywords (URL-encoded)
+    //  domain     fallback: a web search restricted to this site
+    //  hosts      hostnames recognised when found inside embedded metadata
+    //
+    //  Link confidence shown in reports: metadata > direct > direct? (unverified)
+    //  > search > web search.  Fix a pattern here and every report picks it up.
     // =====================================================================
     var PROVIDERS = [
-        { name: "Shutterstock", keys: ["shutterstock"],              idPattern: "digits",   url: "https://www.shutterstock.com/video/clip/{id}" },
-        { name: "AdobeStock",   keys: ["adobestock", "adobe_stock", "adobe stock"], idPattern: "digits", url: "https://stock.adobe.com/video/{id}" },
-        { name: "Pond5",        keys: ["pond5"],                     idPattern: "digits",   url: "https://www.pond5.com/stock-footage/item/{id}" },
-        { name: "Alamy",        keys: ["alamy"],                     idPattern: "alnum",    url: "https://www.alamy.com/stock-video/id/{id}" },
-        { name: "VideoHive",    keys: ["videohive"],                 idPattern: "digits",   url: "https://videohive.net/item/-/{id}" },
-        { name: "iStockPhoto",  keys: ["istock"],                    note: "Manual lookup required (no stable public purchase URL)" },
-        { name: "Getty",        keys: ["getty"],                     note: "Manual lookup required (no stable public purchase URL)" },
-        { name: "Storyblocks",  keys: ["storyblocks"],               note: "Manual lookup required (subscription library)" },
-        { name: "Artlist",      keys: ["artlist"],                   note: "Manual lookup required (subscription library)" },
-        { name: "MotionArray",  keys: ["motionarray", "motion_array"], note: "Manual lookup required (subscription library)" },
-        { name: "Envato",       keys: ["envato"],                    note: "Manual lookup required (subscription library)" },
-        { name: "Artgrid",      keys: ["artgrid"],                   note: "Manual lookup required (subscription library)" },
-        { name: "Filmsupply",   keys: ["filmsupply"],                note: "Manual lookup required (no stable public purchase URL)" },
-        { name: "PremiumBeat",  keys: ["premiumbeat"],               note: "Manual lookup required (no stable public purchase URL)" },
-        { name: "Unsplash",     keys: ["unsplash"],                  note: "Free asset (no purchase required)" }
+        { name: "Shutterstock", keys: ["shutterstock"], idPattern: "digits", hosts: ["shutterstock.com"], domain: "shutterstock.com",
+          direct: "https://www.shutterstock.com/video/clip-{id}", directOk: true,
+          search: "https://www.shutterstock.com/video/search/{q}" },
+        { name: "AdobeStock", keys: ["adobestock", "adobe_stock", "adobe stock"], idPattern: "digits", hosts: ["stock.adobe.com"], domain: "stock.adobe.com",
+          search: "https://stock.adobe.com/search?k={q}" },
+        { name: "Pond5", keys: ["pond5"], idPattern: "digits", hosts: ["pond5.com"], domain: "pond5.com",
+          direct: "https://www.pond5.com/stock-footage/item/{id}",
+          search: "https://www.pond5.com/search?kw={q}" },
+        { name: "Alamy", keys: ["alamy"], idPattern: "alnum", hosts: ["alamy.com"], domain: "alamy.com",
+          search: "https://www.alamy.com/search.html?qt={q}" },
+        { name: "VideoHive", keys: ["videohive"], idPattern: "digits", hosts: ["videohive.net"], domain: "videohive.net",
+          direct: "https://videohive.net/item/-/{id}" },
+        { name: "iStockPhoto", keys: ["istock"], idPattern: "digits", hosts: ["istockphoto.com"], domain: "istockphoto.com",
+          search: "https://www.istockphoto.com/search/2/film?phrase={q}" },
+        { name: "Getty", keys: ["gettyimages", "getty"], idPattern: "digits", hosts: ["gettyimages.com"], domain: "gettyimages.com",
+          search: "https://www.gettyimages.com/search/2/film?phrase={q}" },
+        { name: "Storyblocks", keys: ["storyblocks", "sbv-"], idPattern: "digits", hosts: ["storyblocks.com"], domain: "storyblocks.com",
+          search: "https://www.storyblocks.com/video/search/{q}" },
+        { name: "Artlist", keys: ["artlist"], hosts: ["artlist.io"], domain: "artlist.io" },
+        { name: "MotionArray", keys: ["motionarray", "motion_array"], hosts: ["motionarray.com"], domain: "motionarray.com" },
+        { name: "Envato", keys: ["envato"], hosts: ["elements.envato.com", "envato.com"], domain: "elements.envato.com" },
+        { name: "Artgrid", keys: ["artgrid"], hosts: ["artgrid.io"], domain: "artgrid.io" },
+        { name: "Filmsupply", keys: ["filmsupply"], hosts: ["filmsupply.com"], domain: "filmsupply.com" },
+        { name: "PremiumBeat", keys: ["premiumbeat"], hosts: ["premiumbeat.com"], domain: "premiumbeat.com" },
+        { name: "Unsplash", keys: ["unsplash"], hosts: ["unsplash.com"], note: "Free asset (no purchase required)" }
     ];
 
     var AUTO_DETECT_LABEL = "-Auto-Detect from Filename-";
@@ -251,12 +269,177 @@
             return {
                 provider: prov.name,
                 assetId: assetId,
-                url: (assetId && prov.url) ? prov.url.replace("{id}", assetId) : "",
-                note: prov.note || (assetId ? "" : "Provider recognised but no asset ID found in filename"),
+                url: "",
+                linkKind: "",
+                note: prov.note || "",
                 status: /preview|watermark/.test(name) ? "PREVIEW" : "UNKNOWN"
             };
         }
         return null;
+    }
+
+    // =====================================================================
+    //  LINKS + EMBEDDED METADATA
+    //  resolveAsset(file) = filename detection, then XMP metadata when the
+    //  filename isn't enough, then a purchase link with a confidence label.
+    // =====================================================================
+
+    function providerByName(name) {
+        for (var i = 0; i < PROVIDERS.length; i++) if (PROVIDERS[i].name === name) return PROVIDERS[i];
+        return null;
+    }
+
+    function providerByHost(url) {
+        var m = url.match(/^https?:\/\/([^\/:?#]+)/i);
+        if (!m) return null;
+        var host = m[1].toLowerCase();
+        for (var i = 0; i < PROVIDERS.length; i++) {
+            for (var h = 0; h < PROVIDERS[i].hosts.length; h++) {
+                var want = PROVIDERS[i].hosts[h];
+                if (host === want || host.length > want.length && host.substring(host.length - want.length - 1) === "." + want) return PROVIDERS[i];
+            }
+        }
+        return null;
+    }
+
+    // URLs get handed to the OS shell to open, so only accept plain, boring ones.
+    function safeUrl(u) {
+        return /^https?:\/\/[A-Za-z0-9\-._~:\/?#@=+,%&]+$/.test(u) ? u : "";
+    }
+
+    function decodeEntities(s) {
+        return s.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&apos;/g, "'");
+    }
+
+    // Pull whatever is useful out of an XMP packet's text: a provider URL, provider name, asset ID, title.
+    function parseMetadataText(text) {
+        var out = { url: "", provider: "", assetId: "", title: "" };
+        if (!text) return out;
+
+        var urls = text.match(/https?:\/\/[^\s"'<>\]\)]+/g) || [];
+        for (var i = 0; i < urls.length; i++) {
+            var u = safeUrl(decodeEntities(urls[i]));
+            var pv = u ? providerByHost(u) : null;
+            if (pv) { out.url = u; out.provider = pv.name; break; }
+        }
+
+        var lower = text.toLowerCase();
+        if (!out.provider) {
+            for (var p = 0; p < PROVIDERS.length && !out.provider; p++) {
+                for (var k = 0; k < PROVIDERS[p].keys.length; k++) {
+                    if (lower.indexOf(PROVIDERS[p].keys[k]) !== -1) { out.provider = PROVIDERS[p].name; break; }
+                }
+            }
+        }
+
+        var idm = text.match(/(?:asset|clip|item|media|file|footage)[ _\-]?(?:id|number|no)["'>:=\s]+(\d{6,})/i);
+        if (idm) out.assetId = idm[1];
+        else if (out.url) out.assetId = longestDigitRun(out.url).length >= 6 ? longestDigitRun(out.url) : "";
+
+        var tm = text.match(/<dc:title>[\s\S]*?<rdf:li[^>]*>([^<]+)<\/rdf:li>/);
+        if (tm) out.title = decodeEntities(tm[1]).replace(/^\s+|\s+$/g, "");
+        return out;
+    }
+
+    var xmpState = null; // null = not tried, true/false after loading the library
+
+    function xmpAvailable() {
+        if (xmpState !== null) return xmpState;
+        try {
+            if (typeof ExternalObject.AdobeXMPScript === "undefined") ExternalObject.AdobeXMPScript = new ExternalObject("lib:AdobeXMPScript");
+            xmpState = true;
+        } catch (e) { xmpState = false; }
+        return xmpState;
+    }
+
+    // Read-only; returns parsed metadata or null if the file has none / can't be opened.
+    function readMetadata(file) {
+        if (!xmpAvailable()) return null;
+        var xf = null, packet = "";
+        try {
+            xf = new XMPFile(file.fsName, XMPConstants.UNKNOWN, XMPConstants.OPEN_FOR_READ);
+            var xmp = xf.getXMP();
+            if (xmp) packet = xmp.serialize();
+        } catch (e) {
+            packet = "";
+        }
+        try { if (xf) xf.closeFile(); } catch (e2) { /* nothing to close */ }
+        return packet ? parseMetadataText(packet) : null;
+    }
+
+    function searchQuery(asset, meta, fileName, prov) {
+        if (asset.assetId) return asset.assetId;
+        if (meta && meta.title) return meta.title;
+        var t = nameTokens(fileName), keep = [];
+        for (var i = 0; i < t.length; i++) {
+            if (NAME_STOP_WORDS[t[i]] || /^\d{3,4}p$/.test(t[i])) continue;
+            if (prov && contains(prov.keys, t[i])) continue;
+            keep.push(t[i]);
+        }
+        return keep.join(" ");
+    }
+
+    function attachLink(asset, meta, fileName) {
+        var prov = providerByName(asset.provider);
+        if (meta && meta.url && (!prov || providerByHost(meta.url) === prov)) {
+            asset.url = meta.url;
+            asset.linkKind = "metadata";
+            return asset;
+        }
+        if (!prov) return asset;
+        if (asset.assetId && prov.direct) {
+            asset.url = prov.direct.replace("{id}", asset.assetId);
+            asset.linkKind = prov.directOk ? "direct" : "direct?";
+            return asset;
+        }
+        var q = searchQuery(asset, meta, fileName, prov);
+        if (!q) return asset;
+        if (prov.search) {
+            asset.url = prov.search.replace("{q}", encodeURIComponent(q));
+            asset.linkKind = "search";
+        } else if (prov.domain) {
+            asset.url = "https://www.google.com/search?q=" + encodeURIComponent("site:" + prov.domain + " " + q);
+            asset.linkKind = "web search";
+        }
+        return asset;
+    }
+
+    var assetCache = {};
+
+    // Full lookup for one file. Cached per path; metadata is only read when the filename isn't conclusive.
+    function resolveAsset(file) {
+        var key = file.fsName;
+        if (assetCache[key]) return assetCache[key];
+
+        var asset = detectStockAsset(file.name);
+        var meta = null;
+        if (!asset || !asset.assetId) meta = readMetadata(file);
+
+        if (meta && (meta.provider || meta.url)) {
+            if (!asset) {
+                asset = { provider: meta.provider || "Unknown", assetId: "", url: "", linkKind: "", note: "",
+                          status: isPreviewName(file.name) ? "PREVIEW" : "UNKNOWN" };
+            }
+            if (!asset.assetId && meta.assetId) asset.assetId = meta.assetId;
+            if (asset.provider === "Unknown" && meta.provider) asset.provider = meta.provider;
+        }
+        if (asset) {
+            attachLink(asset, meta, file.name);
+            if (!asset.url && !asset.note) asset.note = "Provider recognised but no link could be built (no ID in filename or metadata)";
+            asset.fromMetadata = !!(meta && (meta.provider || meta.url));
+        }
+        assetCache[key] = asset;
+        return asset;
+    }
+
+    // Open a URL in the default browser (validated: it goes through the shell).
+    function openUrl(url) {
+        var u = safeUrl(url);
+        if (!u) return false;
+        try {
+            system.callSystem(($.os.indexOf("Windows") !== -1) ? 'cmd.exe /c start "" "' + u + '"' : 'open "' + u + '"');
+            return true;
+        } catch (e) { return false; }
     }
 
     // =====================================================================
@@ -360,7 +543,7 @@
             for (var i = 0; i < items.length; i++) {
                 var provider = fixedProvider;
                 if (!provider) {
-                    var hit = detectStockAsset(getUnderlyingFootage(items[i]).file.name);
+                    var hit = resolveAsset(getUnderlyingFootage(items[i]).file);
                     provider = hit ? hit.provider : null;
                 }
                 if (!provider) { skipped++; continue; }
@@ -976,7 +1159,7 @@
         var rows = [];
         for (var i = 0; i < used.length; i++) {
             var fileName = used[i].file.name;
-            var hit = detectStockAsset(fileName);
+            var hit = resolveAsset(used[i].file);
             var licensed = isInFolderNamed(used[i].item, PURCHASED_FOLDER);
             rows.push({
                 fileName: safeDecode(fileName),
@@ -984,6 +1167,7 @@
                 assetId: hit ? hit.assetId : "",
                 status: licensed ? "LICENSED" : (hit ? hit.status : "UNKNOWN"),
                 url: hit ? hit.url : "",
+                linkKind: hit ? hit.linkKind : "",
                 note: hit ? hit.note : "",
                 path: used[i].file.fsName
             });
@@ -996,7 +1180,7 @@
         for (var i = 0; i < rows.length; i++) {
             var r = rows[i];
             var line = r.provider + (r.assetId ? " " + r.assetId : "") + "  |  " + r.status + "  |  " + r.fileName;
-            if (r.url) line += "  |  " + r.url;
+            if (r.url) line += "  |  [" + r.linkKind + "] " + r.url;
             else if (r.note) line += "  |  " + r.note;
             lines.push(line);
         }
@@ -1011,12 +1195,12 @@
         var h = "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>StockBoy Report</title></head><body>\n";
         h += "<h2>Footage used in " + escapeHtml(compName) + "</h2>\n";
         h += "<table border=\"1\" cellpadding=\"4\" cellspacing=\"0\">\n";
-        h += "<tr><th>Provider</th><th>Asset ID</th><th>Status</th><th>File</th><th>Link / Note</th></tr>\n";
+        h += "<tr><th>Provider</th><th>Asset ID</th><th>Status</th><th>File</th><th>Link type</th><th>Link / Note</th></tr>\n";
         for (var i = 0; i < rows.length; i++) {
             var r = rows[i];
             var link = r.url ? "<a href=\"" + escapeHtml(r.url) + "\">" + escapeHtml(r.url) + "</a>" : escapeHtml(r.note);
             h += "<tr><td>" + escapeHtml(r.provider) + "</td><td>" + escapeHtml(r.assetId) + "</td><td>" +
-                 escapeHtml(r.status) + "</td><td>" + escapeHtml(r.fileName) + "</td><td>" + link + "</td></tr>\n";
+                 escapeHtml(r.status) + "</td><td>" + escapeHtml(r.fileName) + "</td><td>" + escapeHtml(r.linkKind) + "</td><td>" + link + "</td></tr>\n";
         }
         return h + "</table>\n</body></html>\n";
     }
@@ -1034,7 +1218,9 @@
         }
         var rows = buildRows(used);
         var asHtml = ui.radioHtml.value;
-        showReportWindow(asHtml ? rowsToHtml(rows, comp.name) : rowsToText(rows), rows.length, asHtml);
+        var links = [];
+        for (var li = 0; li < rows.length; li++) if (safeUrl(rows[li].url)) links.push(rows[li].url);
+        showReportWindow(asHtml ? rowsToHtml(rows, comp.name) : rowsToText(rows), rows.length, asHtml, links);
     }
 
     function copyToClipboard(text) {
@@ -1069,11 +1255,11 @@
         }
     }
 
-    function showReportWindow(report, count, asHtml) {
-        showTextWindow("Footage Source Report", "Found " + pluralize(count, "unique footage item") + " used in this comp and its sub-comps.", report, asHtml);
+    function showReportWindow(report, count, asHtml, links) {
+        showTextWindow("Footage Source Report", "Found " + pluralize(count, "unique footage item") + " used in this comp and its sub-comps.", report, asHtml, links);
     }
 
-    function showTextWindow(title, headline, report, asHtml) {
+    function showTextWindow(title, headline, report, asHtml, links) {
         var win = new Window("palette", title, undefined, { resizeable: true });
         win.orientation = "column";
         win.alignChildren = ["fill", "top"];
@@ -1087,6 +1273,12 @@
         var row = win.add("group");
         row.alignment = "right";
         row.add("button", undefined, "Copy to Clipboard").onClick = function () { copyToClipboard(box.text); };
+        if (links && links.length) {
+            row.add("button", undefined, "Open Links (" + links.length + ")").onClick = function () {
+                if (links.length > 5 && !confirm("Open " + links.length + " browser tabs?")) return;
+                for (var i = 0; i < links.length; i++) openUrl(links[i]);
+            };
+        }
         row.add("button", undefined, "Save...").onClick = function () { saveReportToFile(box.text, asHtml); };
         row.add("button", undefined, "Close").onClick = function () { win.close(); };
 

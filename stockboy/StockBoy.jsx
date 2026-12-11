@@ -10,7 +10,7 @@
 
 (function (thisObj) {
 
-    var VERSION = "0.2";
+    var VERSION = "0.3";
     var TAG_SEPARATOR = " - ";
 
     // =====================================================================
@@ -109,6 +109,16 @@
         var s3 = makeSection("3:  Replace previews with purchased clips");
         var replaceFootageButton = s3.add("button", undefined, "Swap with Purchased");
         replaceFootageButton.alignment = ["center", "top"];
+        var modeGroup = s3.add("group");
+        modeGroup.orientation = "column";
+        modeGroup.alignChildren = ["left", "top"];
+        modeGroup.spacing = 4;
+        modeGroup.margins = 0;
+        modeGroup.alignment = ["center", "top"];
+        var radioSwapFootage = modeGroup.add("radiobutton", undefined, "Footage layers (swap footage for footage)");
+        var radioSwapInside = modeGroup.add("radiobutton", undefined, "Inside footage precomps (precomps stay)");
+        var radioSwapPrecomp = modeGroup.add("radiobutton", undefined, "Precomps -> purchased clip");
+        radioSwapInside.value = true;
 
         // 4: Report
         var s4 = makeSection("4:  Create a list of all utilized footage");
@@ -127,6 +137,9 @@
             tagSourceButton: tagSourceButton,
             stockSourcesList: stockSourcesList,
             replaceFootageButton: replaceFootageButton,
+            radioSwapFootage: radioSwapFootage,
+            radioSwapInside: radioSwapInside,
+            radioSwapPrecomp: radioSwapPrecomp,
             reportButton: reportButton,
             radioPlain: radioPlain,
             radioHtml: radioHtml
@@ -384,11 +397,374 @@
     }
 
     // =====================================================================
-    //  3. SWAP  (not implemented yet)
+    //  3. SWAP
+    //
+    //  Selection rules (button press):
+    //    - Selected clips that look like purchased/final versions are the
+    //      REPLACEMENTS; the placeholders are found in the project.
+    //    - Selected clips that look like previews are the TARGETS; the
+    //      replacements come from the "Purchased" folder (or are imported).
+    //    - Nothing selected: all previews, replaced from the "Purchased" folder.
+    //  Swap modes (workflows):
+    //    footage  - layers using the preview footage directly (outside footage precomps)
+    //    inside   - the footage layer inside each footage precomp (precomps stay)
+    //    precomp  - layers using a footage precomp become the purchased clip itself
     // =====================================================================
 
+    var PURCHASED_FOLDER = "Purchased";
+    var PREVIEW_FOLDER = "Preview Footage";
+    var PURCHASED_LABEL = 9; // green
+
+    var NAME_STOP_WORDS = { preview: 1, watermark: 1, watermarked: 1, lowres: 1, proxy: 1, comp: 1, wm: 1,
+                            hd: 1, fhd: 1, uhd: 1, "4k": 1, "2k": 1, video: 1, final: 1, licensed: 1,
+                            purchased: 1, clean: 1 };
+    var PREVIEW_WORDS = { preview: 1, watermark: 1, watermarked: 1, wm: 1, lowres: 1, proxy: 1, comp: 1 };
+
+    function nameTokens(fileName) {
+        var s = safeDecode(fileName).toLowerCase().replace(/\.[^\.]+$/, "");
+        var raw = s.split(/[^a-z0-9]+/);
+        var out = [];
+        for (var i = 0; i < raw.length; i++) if (raw[i]) out.push(raw[i]);
+        return out;
+    }
+
+    function isPreviewName(fileName) {
+        var t = nameTokens(fileName);
+        for (var i = 0; i < t.length; i++) if (PREVIEW_WORDS[t[i]]) return true;
+        return false;
+    }
+
+    // Filename minus preview/resolution noise, so "clip_preview.mov" ~ "clip_4K.mov".
+    function normalizeStem(fileName) {
+        var t = nameTokens(fileName), keep = [];
+        for (var i = 0; i < t.length; i++) {
+            if (NAME_STOP_WORDS[t[i]] || /^\d{3,4}p$/.test(t[i])) continue;
+            keep.push(t[i]);
+        }
+        return keep.join("_");
+    }
+
+    // Keys used to pair a preview with its purchased clip: asset ID first, filename stem second.
+    function matchKeys(fileName) {
+        var keys = [];
+        var hit = detectStockAsset(fileName);
+        if (hit && hit.assetId) keys.push("id:" + hit.provider + ":" + hit.assetId.toLowerCase());
+        var stem = normalizeStem(fileName);
+        if (stem) keys.push("stem:" + stem);
+        return keys;
+    }
+
+    function sharedKey(a, b, prefix) {
+        for (var i = 0; i < a.length; i++) {
+            if (a[i].indexOf(prefix) !== 0) continue;
+            for (var j = 0; j < b.length; j++) if (a[i] === b[j]) return true;
+        }
+        return false;
+    }
+
+    // Pair each target with exactly one replacement (matched by asset ID, else by name stem).
+    // Items only need .file.name and .file.fsName.
+    function matchPairs(targets, replacements) {
+        var pairs = [], unmatched = [], ambiguous = [], used = {};
+        var rKeys = [];
+        for (var r = 0; r < replacements.length; r++) rKeys.push(matchKeys(replacements[r].file.name));
+
+        for (var t = 0; t < targets.length; t++) {
+            var tk = matchKeys(targets[t].file.name);
+            var byId = [], byStem = [];
+            for (var i = 0; i < replacements.length; i++) {
+                if (replacements[i].file.fsName === targets[t].file.fsName) continue;
+                if (sharedKey(tk, rKeys[i], "id:")) byId.push(i);
+                else if (sharedKey(tk, rKeys[i], "stem:")) byStem.push(i);
+            }
+            var cands = byId.length ? byId : byStem;
+
+            // several project items pointing at the same file are not a real ambiguity
+            var distinct = [], seen = {};
+            for (var c = 0; c < cands.length; c++) {
+                var path = replacements[cands[c]].file.fsName;
+                if (!seen[path]) { seen[path] = true; distinct.push(cands[c]); }
+            }
+
+            if (distinct.length === 1) {
+                pairs.push({ target: targets[t], replacement: replacements[distinct[0]] });
+                used[distinct[0]] = true;
+            } else if (distinct.length > 1) ambiguous.push(targets[t]);
+            else unmatched.push(targets[t]);
+        }
+
+        var spare = [];
+        for (var u = 0; u < replacements.length; u++) if (!used[u]) spare.push(replacements[u]);
+        return { pairs: pairs, unmatched: unmatched, ambiguous: ambiguous, unusedReplacements: spare };
+    }
+
+    // New scale that keeps the on-screen footprint when the source changes size.
+    // effW/effH: footprint of the old source in the units the layer scale applies to.
+    function computeSwapScale(oldScale, effW, effH, newW, newH) {
+        var ratio = Math.min(effW / newW, effH / newH);
+        var out = [oldScale[0] * ratio, oldScale[1] * ratio];
+        if (oldScale.length > 2) out.push(oldScale[2]);
+        return out;
+    }
+
+    function isInFolderNamed(item, name) {
+        var f = item.parentFolder, lname = name.toLowerCase();
+        while (f && f !== app.project.rootFolder) {
+            if (f.name.toLowerCase() === lname) return true;
+            f = f.parentFolder;
+        }
+        return false;
+    }
+
+    function isPreviewFootage(item) {
+        if (isInFolderNamed(item, PURCHASED_FOLDER)) return false;
+        return isPreviewName(item.file.name) || isInFolderNamed(item, PREVIEW_FOLDER);
+    }
+
+    function addSelectedFootage(item, out) {
+        var i;
+        if (item instanceof FolderItem) {
+            for (i = 1; i <= item.items.length; i++) addSelectedFootage(item.items[i], out);
+            return;
+        }
+        var footage = getUnderlyingFootage(item);
+        if (!footage) return;
+        for (i = 0; i < out.length; i++) if (out[i].id === footage.id) return;
+        out.push(footage);
+    }
+
+    function getSelectedFootage() {
+        var out = [], sel = app.project.selection;
+        for (var i = 0; i < sel.length; i++) addSelectedFootage(sel[i], out);
+        return out;
+    }
+
+    function hasMatchIn(item, pool) {
+        return matchPairs([item], pool).pairs.length > 0;
+    }
+
+    function importPurchasedFiles() {
+        var files = File.openDialog("Select the purchased footage files to import", "", true);
+        if (!files) return [];
+        if (!(files instanceof Array)) files = [files];
+
+        var items = [];
+        app.beginUndoGroup("Import Purchased Footage");
+        try {
+            var folder = getOrCreateFolder(PURCHASED_FOLDER);
+            var existing = collectProjectItems(isFileFootage);
+            for (var i = 0; i < files.length; i++) {
+                var item = null;
+                for (var e = 0; e < existing.length; e++) {
+                    if (existing[e].file.fsName === files[i].fsName) { item = existing[e]; break; }
+                }
+                try {
+                    if (!item) item = app.project.importFile(new ImportOptions(files[i]));
+                    item.parentFolder = folder;
+                    if (isFileFootage(item)) items.push(item);
+                } catch (err) { /* unsupported file type: skip */ }
+            }
+        } finally {
+            app.endUndoGroup();
+        }
+        return items;
+    }
+
+    // Decide which clips are targets (previews) and which are replacements (purchased).
+    function resolveSwapSets() {
+        var all = collectProjectItems(isFileFootage);
+        var previewPool = [], purchasedPool = [], i;
+        for (i = 0; i < all.length; i++) {
+            if (isInFolderNamed(all[i], PURCHASED_FOLDER)) purchasedPool.push(all[i]);
+            else if (isPreviewFootage(all[i])) previewPool.push(all[i]);
+        }
+
+        var selPurchased = [], selPreview = [], sel = getSelectedFootage();
+        for (i = 0; i < sel.length; i++) {
+            if (isInFolderNamed(sel[i], PURCHASED_FOLDER)) selPurchased.push(sel[i]);
+            else if (isPreviewFootage(sel[i])) selPreview.push(sel[i]);
+            else if (hasMatchIn(sel[i], previewPool)) selPurchased.push(sel[i]);   // final-looking and has a placeholder
+            else selPreview.push(sel[i]);
+        }
+
+        var targets, replacements, replacementsSelected = false;
+        if (selPurchased.length) {
+            replacements = selPurchased;
+            replacementsSelected = true;
+            targets = selPreview.length ? selPreview : previewPool;
+        } else if (selPreview.length) {
+            targets = selPreview;
+            replacements = purchasedPool;
+        } else {
+            targets = previewPool;
+            replacements = purchasedPool;
+        }
+
+        if (!targets.length) {
+            alert("No preview footage found.\n\nFootage inside a '" + PREVIEW_FOLDER + "' folder, or with 'preview' / 'watermark' in the filename, counts as a preview. " +
+                  "You can also select the clips to replace.");
+            return null;
+        }
+
+        if (!replacements.length) {
+            if (!confirm("No clips found in a '" + PURCHASED_FOLDER + "' folder.\n\nImport your purchased files now?")) return null;
+            replacements = importPurchasedFiles();
+            if (!replacements.length) return null;
+        }
+        return { targets: targets, replacements: replacements, replacementsSelected: replacementsSelected };
+    }
+
+    function getSwapMode() {
+        if (ui.radioSwapFootage.value) return "footage";
+        if (ui.radioSwapPrecomp.value) return "precomp";
+        return "inside";
+    }
+
+    // Index every layer in the project once: { comp, layer, srcId, inPrecomp }.
+    function buildLayerIndex() {
+        var layers = [], precompsByFootage = {};
+        var comps = collectProjectItems(function (it) { return it instanceof CompItem; });
+        for (var c = 0; c < comps.length; c++) {
+            var comp = comps[c];
+            var isPre = isFootagePrecomp(comp);
+            if (isPre) {
+                var fid = comp.layer(1).source.id;
+                if (!precompsByFootage[fid]) precompsByFootage[fid] = [];
+                precompsByFootage[fid].push(comp);
+            }
+            for (var l = 1; l <= comp.numLayers; l++) {
+                var layer = comp.layer(l);
+                if (layer.source) layers.push({ comp: comp, layer: layer, srcId: layer.source.id, inPrecomp: isPre });
+            }
+        }
+        return { layers: layers, precompsByFootage: precompsByFootage };
+    }
+
+    // Layers to change for one preview clip, with the footprint needed to rescale.
+    function jobsFor(mode, target, index) {
+        var jobs = [], i;
+        if (mode === "footage" || mode === "inside") {
+            for (i = 0; i < index.layers.length; i++) {
+                var e = index.layers[i];
+                if (e.srcId !== target.id) continue;
+                if ((mode === "inside") !== e.inPrecomp) continue;
+                jobs.push({ comp: e.comp, layer: e.layer, effW: target.width, effH: target.height });
+            }
+        } else {
+            var pres = index.precompsByFootage[target.id] || [];
+            for (var p = 0; p < pres.length; p++) {
+                var inner = pres[p].layer(1), s = inner.transform.scale.value;
+                var effW = target.width * Math.abs(s[0]) / 100, effH = target.height * Math.abs(s[1]) / 100;
+                for (i = 0; i < index.layers.length; i++) {
+                    if (index.layers[i].srcId !== pres[p].id) continue;
+                    jobs.push({ comp: index.layers[i].comp, layer: index.layers[i].layer, effW: effW, effH: effH });
+                }
+            }
+        }
+        return jobs;
+    }
+
+    function swapLayer(job, newSource) {
+        var layer = job.layer, tr = layer.transform;
+        var scaleProp = tr.scale, anchorProp = tr.anchorPoint;
+        var old = layer.source;
+        var oldScale = scaleProp.value, oldAnchor = anchorProp.value;
+        var canScale = scaleProp.numKeys === 0 && !scaleProp.expressionEnabled;
+        var canAnchor = anchorProp.numKeys === 0 && !anchorProp.expressionEnabled &&
+                        Math.abs(oldAnchor[0] - old.width / 2) < 1 && Math.abs(oldAnchor[1] - old.height / 2) < 1;
+
+        layer.replaceSource(newSource, true);
+
+        if (canScale) scaleProp.setValue(computeSwapScale(oldScale, job.effW, job.effH, newSource.width, newSource.height));
+        if (canAnchor) {
+            var na = [newSource.width / 2, newSource.height / 2];
+            if (oldAnchor.length > 2) na.push(oldAnchor[2]);
+            anchorProp.setValue(na);
+        }
+        return canScale;
+    }
+
+    function shortName(item) { return safeDecode(item.file.name); }
+
     function replaceFootage() {
-        alert("Swap with Purchased isn't built yet.\nSee PLAN.md, Phase 2.");
+        if (!app.project) return;
+        var sets = resolveSwapSets();
+        if (!sets) return;
+
+        var result = matchPairs(sets.targets, sets.replacements);
+
+        // Nothing matched against what's in the project: maybe the purchased files aren't imported yet.
+        if (!result.pairs.length && !sets.replacementsSelected &&
+            confirm("None of the previews match the purchased clips in the project.\n\nImport purchased files now?")) {
+            var imported = importPurchasedFiles();
+            if (imported.length) result = matchPairs(sets.targets, sets.replacements.concat(imported));
+        }
+
+        // One clip vs one clip with no recognisable link: let the user pair them by hand.
+        if (!result.pairs.length && sets.targets.length === 1 && sets.replacements.length === 1 &&
+            sets.targets[0].file.fsName !== sets.replacements[0].file.fsName &&
+            confirm("Couldn't match these automatically. Swap them anyway?\n\n" +
+                    shortName(sets.targets[0]) + "  ->  " + shortName(sets.replacements[0]))) {
+            result.pairs.push({ target: sets.targets[0], replacement: sets.replacements[0] });
+            result.unmatched = [];
+        }
+
+        if (!result.pairs.length) {
+            alert("No preview could be matched to a purchased clip.\n\nClips are paired by the asset ID in the filename, " +
+                  "or by an identical name once words like 'preview' and '4K' are ignored.");
+            return;
+        }
+
+        var mode = getSwapMode();
+        var index = buildLayerIndex();
+        var plan = [], totalJobs = 0;
+        for (var i = 0; i < result.pairs.length; i++) {
+            var jobs = jobsFor(mode, result.pairs[i].target, index);
+            plan.push({ pair: result.pairs[i], jobs: jobs });
+            totalJobs += jobs.length;
+        }
+        if (!totalJobs) {
+            alert("Matched " + pluralize(result.pairs.length, "clip") + ", but nothing in the project uses them in the chosen swap mode.\n" +
+                  "Try another mode.");
+            return;
+        }
+
+        // Dry-run summary
+        var modeText = { footage: "footage layers", inside: "layers inside footage precomps", precomp: "precomps (replaced by the clip itself)" }[mode];
+        var msg = "Swap " + pluralize(totalJobs, "layer") + " (" + modeText + ") for " + pluralize(plan.length, "purchased clip") + "?\n\n";
+        for (var m = 0; m < plan.length && m < 10; m++) {
+            msg += shortName(plan[m].pair.target) + "  ->  " + shortName(plan[m].pair.replacement) + "  (" + pluralize(plan[m].jobs.length, "layer") + ")\n";
+        }
+        if (plan.length > 10) msg += "...and " + (plan.length - 10) + " more\n";
+        if (result.unmatched.length) msg += "\n" + pluralize(result.unmatched.length, "preview") + " with no purchased match will be left alone.";
+        if (result.ambiguous.length) msg += "\n" + pluralize(result.ambiguous.length, "preview") + " matched several purchased clips and will be left alone.";
+        if (!confirm(msg)) return;
+
+        // Apply
+        var done = 0, failed = [], fixedByHand = 0;
+        app.beginUndoGroup("Swap with Purchased");
+        try {
+            for (var p = 0; p < plan.length; p++) {
+                var rep = plan[p].pair.replacement;
+                for (var j = 0; j < plan[p].jobs.length; j++) {
+                    var job = plan[p].jobs[j];
+                    try {
+                        if (!swapLayer(job, rep)) fixedByHand++;
+                        done++;
+                    } catch (err) {
+                        failed.push(job.comp.name + " / " + job.layer.name + ": " + err.message);
+                    }
+                }
+                try { rep.label = PURCHASED_LABEL; } catch (e2) { /* label is cosmetic */ }
+            }
+        } finally {
+            app.endUndoGroup();
+        }
+
+        var out = "Swapped " + pluralize(done, "layer") + ".";
+        if (fixedByHand) out += "\n" + pluralize(fixedByHand, "layer") + " have animated/expression scale and weren't resized. Check them.";
+        if (failed.length) out += "\n\nFailed (" + failed.length + "):\n" + failed.slice(0, 8).join("\n");
+        alert(out);
     }
 
     // =====================================================================
@@ -430,11 +806,12 @@
         for (var i = 0; i < used.length; i++) {
             var fileName = used[i].file.name;
             var hit = detectStockAsset(fileName);
+            var licensed = isInFolderNamed(used[i].item, PURCHASED_FOLDER);
             rows.push({
                 fileName: safeDecode(fileName),
                 provider: hit ? hit.provider : "Unknown",
                 assetId: hit ? hit.assetId : "",
-                status: hit ? hit.status : "UNKNOWN",
+                status: licensed ? "LICENSED" : (hit ? hit.status : "UNKNOWN"),
                 url: hit ? hit.url : "",
                 note: hit ? hit.note : "",
                 path: used[i].file.fsName

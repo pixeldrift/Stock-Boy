@@ -1,11 +1,11 @@
 # StockBoy – status & plan
 
-## What exists (`StockBoy.jsx`, v0.2)
+## What exists (`StockBoy.jsx`, v0.3)
 | Step | Status |
 |---|---|
 | 1 Precomp (HD/4K) | Working (untested in AE) |
 | 2 Tag source (manual dropdown, or auto-detect from filename) | Working (untested in AE) |
-| 3 Swap with purchased | **Stub** |
+
 | 4 Report (plain text / HTML, copy, save) | Working (untested in AE) |
 
 Nothing has been run inside After Effects yet — only syntax-checked and the
@@ -28,7 +28,7 @@ filename-detection logic tested in Node. **First task: smoke-test in AE.**
 
 ## UI features that had no code (found across all versions)
 1. **HTML report radio** (03) – was dead; now implemented.
-2. **"Swap with Purchased" button** (all versions) – still a stub.
+2. **"Swap with Purchased" button** (all versions) – implemented in v0.3, see below.
 3. **Tag "Select Source Site" guard / Tag All dialog** (03) – kept; "Tag All" now confirms count.
 4. `StockTrader copy.jsx` TODOs, none implemented:
    - Group report by provider
@@ -52,13 +52,20 @@ filename-detection logic tested in Node. **First task: smoke-test in AE.**
 - One `scanProject()` returning `[{item, footage, path, provider, assetId, status, usedIn[]}]`;
   tag, report and swap all consume it (this is the refactor, done when the shape is known).
 
-**Phase 2 – Swap (the core feature)**
-- UI: folder picker for purchased files (+ remember last folder).
-- Match preview -> purchased by asset ID (filename contains same ID, ignoring "preview"/"watermark"/resolution tokens).
-- Apply with `footage.replaceSource(newFile, false)` so every layer/precomp keeps its effects & keyframes.
-- Handle size mismatch (re-fit scale), duration mismatch, and unmatched files (list for the user).
-- Dry-run summary dialog before applying; single undo group.
-- Mark swapped items LICENSED (rename or label colour) so the report can show PREVIEW vs LICENSED.
+**Phase 2 – Swap (built in v0.3, needs AE testing)**
+Selection rules:
+- Selected clips that look purchased (in a `Purchased` folder, or non-preview names that match a preview in the project) = the replacements; placeholders are found in the project.
+- Selected clips that look like previews (`Preview Footage` folder, or `preview`/`watermark`/`wm`/`comp`/`proxy` in the filename) = the targets; replacements come from the `Purchased` folder.
+- Nothing selected = all previews, replaced from the `Purchased` folder.
+- No `Purchased` folder, or nothing matches: asks to import files (file picker -> `Purchased` folder).
+- One selected clip vs one selected clip with no recognisable link: offers a manual pair.
+Matching: asset ID (provider + ID) first, then filename stem ignoring preview/resolution words. Several different purchased files for one preview = ambiguous, skipped and reported.
+Workflow modes (radio buttons):
+- Footage layers: layers using preview footage directly (outside footage precomps).
+- Inside footage precomps: swap the footage layer in each precomp; precomps stay (default).
+- Precomps -> purchased clip: layers using a footage precomp become the clip itself; scale and anchor are recalculated.
+Uses `layer.replaceSource`, so effects/keyframes survive. Dry-run summary before applying, one undo group, purchased clips labelled green, report marks anything in `Purchased` as LICENSED. Layers with animated or expression scale are swapped but not resized, and reported.
+Still to do for swap: trim/duration mismatch handling, "swap back" to previews, per-pair manual override for ambiguous matches, folder-import option (whole folder, not just files), settings memory.
 
 **Phase 3 – Report upgrades**
 - Group by provider, flag missing links, status column from labels, CSV option.

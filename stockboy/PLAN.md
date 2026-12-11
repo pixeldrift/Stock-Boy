@@ -1,6 +1,6 @@
 # StockBoy – status & plan
 
-## What exists (`StockBoy.jsx`, v0.3)
+## What exists (`StockBoy.jsx`, v0.4)
 | Step | Status |
 |---|---|
 | 1 Precomp (HD/4K) | Working (untested in AE) |
@@ -65,6 +65,13 @@ Workflow modes (radio buttons):
 - Inside footage precomps: swap the footage layer in each precomp; precomps stay (default).
 - Precomps -> purchased clip: layers using a footage precomp become the clip itself; scale and anchor are recalculated.
 Uses `layer.replaceSource`, so effects/keyframes survive. Dry-run summary before applying, one undo group, purchased clips labelled green, report marks anything in `Purchased` as LICENSED. Layers with animated or expression scale are swapped but not resized, and reported.
+Resolution-change handling (v0.4, on by default, three checkboxes):
+- **Keep on-screen size:** compares old vs new pixel size (k) and divides layer scale by k, keyframes included (half-size preview at 200% -> 250% becomes 100% -> 125% on the full-size clip). Anchor point is remapped the same way.
+- **Re-fit masks:** mask paths (and tangents), feather and expansion are remapped into the new source's pixels, keyframes included, relative to the source centre so they stay aligned even if the aspect ratio differs. Works on old-style comps with no precomp.
+- **Scale effect sizes** (off by default, always reported): Drop Shadow, Gaussian/Box Blur, Glow, Directional Blur, Bevel Alpha, Stroke, Unsharp Mask pixel values are multiplied by k. Effects that depend on layer size but aren't auto-fixed (Mosaic, Fractal Noise, Turbulent Displace, Lens Flare) are flagged.
+- Dry-run summary says how many layers have masks, effects or scale keyframes; afterwards a notes window lists every layer that needs a manual look (expressions on scale/anchor/masks are skipped, not guessed at).
+Known gaps: effect property names are matched by English display name (other AE languages won't auto-fix); effect point params, layer styles, expressions that use `sourceRectAtTime`, and track-matte layers aren't adjusted; layer position is assumed to already be right on screen.
+
 Still to do for swap: trim/duration mismatch handling, "swap back" to previews, per-pair manual override for ambiguous matches, folder-import option (whole folder, not just files), settings memory.
 
 **Phase 3 – Report upgrades**

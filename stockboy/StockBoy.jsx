@@ -10,7 +10,7 @@
 
 (function (thisObj) {
 
-    var VERSION = "0.3";
+    var VERSION = "0.4";
     var TAG_SEPARATOR = " - ";
 
     // =====================================================================
@@ -119,6 +119,13 @@
         var radioSwapInside = modeGroup.add("radiobutton", undefined, "Inside footage precomps (precomps stay)");
         var radioSwapPrecomp = modeGroup.add("radiobutton", undefined, "Precomps -> purchased clip");
         radioSwapInside.value = true;
+        var optRescale = s3.add("checkbox", undefined, "Keep on-screen size (rescale to match new clip)");
+        optRescale.value = true;
+        var optMasks = s3.add("checkbox", undefined, "Re-fit masks to the new clip");
+        optMasks.value = true;
+        var optEffects = s3.add("checkbox", undefined, "Scale effect sizes (shadow, blur, glow...)");
+        optEffects.value = false;
+        optRescale.onClick = function () { optMasks.enabled = optEffects.enabled = optRescale.value; };
 
         // 4: Report
         var s4 = makeSection("4:  Create a list of all utilized footage");
@@ -140,6 +147,9 @@
             radioSwapFootage: radioSwapFootage,
             radioSwapInside: radioSwapInside,
             radioSwapPrecomp: radioSwapPrecomp,
+            optRescale: optRescale,
+            optMasks: optMasks,
+            optEffects: optEffects,
             reportButton: reportButton,
             radioPlain: radioPlain,
             radioHtml: radioHtml
@@ -498,14 +508,94 @@
         return { pairs: pairs, unmatched: unmatched, ambiguous: ambiguous, unusedReplacements: spare };
     }
 
-    // New scale that keeps the on-screen footprint when the source changes size.
-    // effW/effH: footprint of the old source in the units the layer scale applies to.
-    function computeSwapScale(oldScale, effW, effH, newW, newH) {
-        var ratio = Math.min(effW / newW, effH / newH);
-        var out = [oldScale[0] * ratio, oldScale[1] * ratio];
-        if (oldScale.length > 2) out.push(oldScale[2]);
+    // ---- Resolution-change math (pure functions) -------------------------
+    // Swapping a source for one of a different size: k = how much bigger the new
+    // source's pixels are than the old one's, for the same on-screen footprint.
+    //   effW/effH: footprint of the old source (in the units the layer scale applies to)
+    // Layer scale is multiplied by 1/k; anything measured in layer pixels
+    // (anchor, masks, effect sizes) is multiplied by k.
+    function computeFactor(effW, effH, newW, newH) {
+        return Math.max(newW / effW, newH / effH);
+    }
+
+    // Map a layer-space point (or [x, y, z]) from the old source's pixels to the new one's.
+    function mapPoint(v, oldC, newC, k) {
+        var out = [(v[0] - oldC[0]) * k + newC[0], (v[1] - oldC[1]) * k + newC[1]];
+        if (v.length > 2) out.push(v[2] * k);
         return out;
     }
+
+    function scaleValue(v, k) {
+        if (typeof v === "number") return v * k;
+        var out = [];
+        for (var i = 0; i < v.length; i++) out.push(v[i] * k);
+        return out;
+    }
+
+    // Plain-data version of a mask path, remapped for the new source.
+    function mapShapeData(sh, k, oldC, newC) {
+        var d = { vertices: [], inTangents: [], outTangents: [], closed: sh.closed };
+        for (var i = 0; i < sh.vertices.length; i++) {
+            d.vertices.push(mapPoint(sh.vertices[i], oldC, newC, k));
+            d.inTangents.push(scaleValue(sh.inTangents[i], k));     // tangents are offsets: scale only
+            d.outTangents.push(scaleValue(sh.outTangents[i], k));
+        }
+        return d;
+    }
+
+    function buildShape(d, src) {
+        var sh = new Shape();
+        sh.vertices = d.vertices;
+        sh.inTangents = d.inTangents;
+        sh.outTangents = d.outTangents;
+        sh.closed = d.closed;
+        // variable-width mask feather points (AE 2022+); radii are in pixels
+        try {
+            if (src.featherSegLocs && src.featherSegLocs.length) {
+                sh.featherSegLocs = src.featherSegLocs;
+                sh.featherRelSegLocs = src.featherRelSegLocs;
+                sh.featherRadii = scaleValue(src.featherRadii, d.k);
+                sh.featherInterps = src.featherInterps;
+                sh.featherTensions = src.featherTensions;
+                sh.featherTypes = src.featherTypes;
+                sh.featherRelCornerAngles = src.featherRelCornerAngles;
+            }
+        } catch (e) { /* older AE: no variable feather */ }
+        return sh;
+    }
+
+    // Apply fn to a property's value, or to every keyframe value. False if an expression drives it.
+    function mapProp(prop, fn) {
+        if (!prop) return true;
+        if (prop.expressionEnabled) return false;
+        if (prop.numKeys > 0) {
+            for (var i = 1; i <= prop.numKeys; i++) prop.setValueAtKey(i, fn(prop.keyValue(i)));
+        } else {
+            prop.setValue(fn(prop.value));
+        }
+        return true;
+    }
+
+    function round2(n) { return Math.round(n * 100) / 100; }
+
+    function contains(arr, x) {
+        for (var i = 0; i < arr.length; i++) if (arr[i] === x) return true;
+        return false;
+    }
+
+    // Effects whose pixel-based values are measured in layer pixels (so they look different
+    // when the layer's resolution changes). Property names are the English display names.
+    var SIZE_FIX = {
+        "ADBE Drop Shadow":      ["Distance", "Softness"],
+        "ADBE Gaussian Blur 2":  ["Blurriness"],
+        "ADBE Box Blur2":        ["Blur Radius"],
+        "ADBE Glo2":             ["Glow Radius"],
+        "ADBE Motion Blur":      ["Blur Length"],
+        "ADBE Bevel Alpha":      ["Edge Thickness"],
+        "ADBE Stroke":           ["Brush Size"],
+        "ADBE Unsharp Mask2":    ["Radius"]
+    };
+    var SIZE_WARN = { "ADBE Mosaic": 1, "ADBE Fractal Noise": 1, "ADBE Turbulent Displace": 1, "ADBE Lens Flare": 1 };
 
     function isInFolderNamed(item, name) {
         var f = item.parentFolder, lname = name.toLowerCase();
@@ -664,24 +754,97 @@
         return jobs;
     }
 
-    function swapLayer(job, newSource) {
-        var layer = job.layer, tr = layer.transform;
-        var scaleProp = tr.scale, anchorProp = tr.anchorPoint;
-        var old = layer.source;
-        var oldScale = scaleProp.value, oldAnchor = anchorProp.value;
-        var canScale = scaleProp.numKeys === 0 && !scaleProp.expressionEnabled;
-        var canAnchor = anchorProp.numKeys === 0 && !anchorProp.expressionEnabled &&
-                        Math.abs(oldAnchor[0] - old.width / 2) < 1 && Math.abs(oldAnchor[1] - old.height / 2) < 1;
+    function adjustMasks(layer, k, oldC, newC, notes) {
+        var parade = layer.property("ADBE Mask Parade");
+        if (!parade) return;
+        for (var i = 1; i <= parade.numProperties; i++) {
+            var m = parade.property(i), ok = true;
+            ok = mapProp(m.property("ADBE Mask Shape"), function (sh) {
+                var d = mapShapeData(sh, k, oldC, newC);
+                d.k = k;
+                return buildShape(d, sh);
+            }) && ok;
+            ok = mapProp(m.property("ADBE Mask Feather"), function (v) { return scaleValue(v, k); }) && ok;
+            ok = mapProp(m.property("ADBE Mask Offset"), function (v) { return scaleValue(v, k); }) && ok;
+            if (!ok) notes.push("mask '" + m.name + "' has an expression - not re-fitted");
+        }
+    }
+
+    function adjustEffects(layer, k, fix, notes) {
+        var parade = layer.property("ADBE Effect Parade");
+        if (!parade) return;
+        var others = 0;
+        for (var e = 1; e <= parade.numProperties; e++) {
+            var fx = parade.property(e), names = SIZE_FIX[fx.matchName];
+            if (names) {
+                var done = [], todo = [];
+                for (var q = 1; q <= fx.numProperties; q++) {
+                    var pr = fx.property(q);
+                    if (!contains(names, pr.name)) continue;
+                    if (fix && mapProp(pr, function (v) { return scaleValue(v, k); })) done.push(pr.name);
+                    else todo.push(pr.name);
+                }
+                if (done.length) notes.push(fx.name + ": " + done.join(", ") + " scaled x" + round2(k));
+                if (todo.length) notes.push(fx.name + ": check " + todo.join(", ") + " (needs x" + round2(k) + " to look the same)");
+            } else if (SIZE_WARN[fx.matchName]) {
+                notes.push(fx.name + ": depends on layer size, check it by eye");
+            } else {
+                others++;
+            }
+        }
+        if (others) notes.push(pluralize(others, "other effect") + " - spot check");
+    }
+
+    // Swap one layer's source and (optionally) carry its look across to the new resolution.
+    function swapLayer(job, newSource, opts) {
+        var layer = job.layer, tr = layer.transform, old = layer.source, notes = [];
+        var oldC = [old.width / 2, old.height / 2], newC = [newSource.width / 2, newSource.height / 2];
+        var k = computeFactor(job.effW, job.effH, newSource.width, newSource.height);
 
         layer.replaceSource(newSource, true);
+        if (!opts.rescale) return notes;
 
-        if (canScale) scaleProp.setValue(computeSwapScale(oldScale, job.effW, job.effH, newSource.width, newSource.height));
-        if (canAnchor) {
-            var na = [newSource.width / 2, newSource.height / 2];
-            if (oldAnchor.length > 2) na.push(oldAnchor[2]);
-            anchorProp.setValue(na);
+        if (!mapProp(tr.scale, function (v) {
+            var o = [v[0] / k, v[1] / k];
+            if (v.length > 2) o.push(v[2]);
+            return o;
+        })) notes.push("scale has an expression - not resized");
+
+        if (!mapProp(tr.anchorPoint, function (v) { return mapPoint(v, oldC, newC, k); })) {
+            notes.push("anchor point has an expression - not adjusted");
         }
-        return canScale;
+        if (opts.masks) adjustMasks(layer, k, oldC, newC, notes);
+        adjustEffects(layer, k, opts.effects, notes);
+        return notes;
+    }
+
+    // One-line-per-topic summary of what the swap will touch beyond the source itself.
+    function describeLayerWork(plan, opts) {
+        var masks = 0, fx = 0, warnFx = 0, anim = 0, total = 0;
+        for (var p = 0; p < plan.length; p++) {
+            for (var j = 0; j < plan[p].jobs.length; j++) {
+                var layer = plan[p].jobs[j].layer;
+                total++;
+                var mp = layer.property("ADBE Mask Parade");
+                if (mp && mp.numProperties > 0) masks++;
+                if (layer.transform.scale.numKeys > 0) anim++;
+                var ep = layer.property("ADBE Effect Parade");
+                if (ep) {
+                    for (var e = 1; e <= ep.numProperties; e++) {
+                        if (SIZE_FIX[ep.property(e).matchName]) { fx++; break; }
+                    }
+                    for (var w = 1; w <= ep.numProperties; w++) {
+                        if (SIZE_WARN[ep.property(w).matchName]) { warnFx++; break; }
+                    }
+                }
+            }
+        }
+        if (!opts.rescale) return "Rescale is OFF: layers keep their scale numbers, so the new clip's on-screen size will change.";
+        var lines = ["Layer scale/anchor will be adjusted to keep the on-screen size" + (anim ? " (" + pluralize(anim, "layer") + " have scale keyframes, which will be converted)." : ".")];
+        if (masks) lines.push(opts.masks ? pluralize(masks, "layer") + " with masks will be re-fitted." : pluralize(masks, "layer") + " have masks and will NOT be re-fitted.");
+        if (fx) lines.push(opts.effects ? pluralize(fx, "layer") + " have size-dependent effects that will be scaled." : pluralize(fx, "layer") + " have size-dependent effects (shadow/blur/glow...) - NOT adjusted, they'll be listed afterwards.");
+        if (warnFx) lines.push(pluralize(warnFx, "layer") + " have effects that depend on layer size and need a manual check.");
+        return lines.join("\n");
     }
 
     function shortName(item) { return safeDecode(item.file.name); }
@@ -738,10 +901,13 @@
         if (plan.length > 10) msg += "...and " + (plan.length - 10) + " more\n";
         if (result.unmatched.length) msg += "\n" + pluralize(result.unmatched.length, "preview") + " with no purchased match will be left alone.";
         if (result.ambiguous.length) msg += "\n" + pluralize(result.ambiguous.length, "preview") + " matched several purchased clips and will be left alone.";
+        var opts0 = { rescale: ui.optRescale.value, masks: ui.optMasks.value, effects: ui.optEffects.value };
+        msg += "\n\n" + describeLayerWork(plan, opts0);
         if (!confirm(msg)) return;
 
         // Apply
-        var done = 0, failed = [], fixedByHand = 0;
+        var opts = { rescale: ui.optRescale.value, masks: ui.optMasks.value, effects: ui.optEffects.value };
+        var done = 0, failed = [], notes = [];
         app.beginUndoGroup("Swap with Purchased");
         try {
             for (var p = 0; p < plan.length; p++) {
@@ -749,7 +915,8 @@
                 for (var j = 0; j < plan[p].jobs.length; j++) {
                     var job = plan[p].jobs[j];
                     try {
-                        if (!swapLayer(job, rep)) fixedByHand++;
+                        var jobNotes = swapLayer(job, rep, opts);
+                        for (var n = 0; n < jobNotes.length; n++) notes.push(job.comp.name + " / " + job.layer.name + ": " + jobNotes[n]);
                         done++;
                     } catch (err) {
                         failed.push(job.comp.name + " / " + job.layer.name + ": " + err.message);
@@ -762,9 +929,13 @@
         }
 
         var out = "Swapped " + pluralize(done, "layer") + ".";
-        if (fixedByHand) out += "\n" + pluralize(fixedByHand, "layer") + " have animated/expression scale and weren't resized. Check them.";
+        if (!opts.rescale) out += "\nOn-screen size was NOT preserved (rescale is off).";
         if (failed.length) out += "\n\nFailed (" + failed.length + "):\n" + failed.slice(0, 8).join("\n");
+        if (notes.length) out += "\n\n" + pluralize(notes.length, "note") + " to review (opening list).";
         alert(out);
+        if (notes.length || failed.length) {
+            showTextWindow("Swap notes", "Check these layers after the swap:", failed.concat(notes).join("\n"), false, notes.length + failed.length);
+        }
     }
 
     // =====================================================================
@@ -899,11 +1070,15 @@
     }
 
     function showReportWindow(report, count, asHtml) {
-        var win = new Window("palette", "Footage Source Report", undefined, { resizeable: true });
+        showTextWindow("Footage Source Report", "Found " + pluralize(count, "unique footage item") + " used in this comp and its sub-comps.", report, asHtml);
+    }
+
+    function showTextWindow(title, headline, report, asHtml) {
+        var win = new Window("palette", title, undefined, { resizeable: true });
         win.orientation = "column";
         win.alignChildren = ["fill", "top"];
 
-        win.add("statictext", undefined, "Found " + pluralize(count, "unique footage item") + " used in this comp and its sub-comps.");
+        win.add("statictext", undefined, headline);
 
         var box = win.add("edittext", undefined, report, { multiline: true, scrollable: true });
         box.alignment = ["fill", "fill"];

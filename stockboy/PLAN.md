@@ -5,7 +5,7 @@
 |---|---|
 | 1 Precomp (HD/4K) | Working (untested in AE) |
 | 2 Tag source (manual dropdown, or auto-detect from filename) | Working (untested in AE) |
-
+| 3 Swap with purchased (3 workflow modes) | Implemented in v0.3 (untested in AE) |
 | 4 Report (plain text / HTML, copy, save) | Working (untested in AE) |
 
 Nothing has been run inside After Effects yet — only syntax-checked and the

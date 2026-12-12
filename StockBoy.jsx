@@ -10,7 +10,7 @@
 
 (function (thisObj) {
 
-    var VERSION = "0.7";
+    var VERSION = "0.8";
     var TAG_SEPARATOR = " - ";
 
     // =====================================================================
@@ -1387,7 +1387,9 @@
         }
 
         var opts = { rescale: ui.optRescale.value, masks: ui.optMasks.value, effects: ui.optEffects.value };
-        if (cfg.confirmed) {
+        if (cfg.silent) {
+            // swap back: nothing to confirm, the swap record says exactly what was changed
+        } else if (cfg.confirmed) {
             // pairs were already approved in the preview dialog: only stop for serious timing problems
             var tw = describeTiming(plan);
             if (tw.indexOf("WARNING") === 0 && !confirm(tw + "Continue anyway?")) return;
@@ -1426,6 +1428,7 @@
         var out = cfg.doneVerb + " " + pluralize(done, "layer") + ".";
         if (!opts.rescale) out += "\nOn-screen size was NOT preserved (rescale is off).";
         if (failed.length) out += "\n\nFailed (" + failed.length + "):\n" + failed.slice(0, 8).join("\n");
+        if (cfg.doneNote) out += "\n\n" + cfg.doneNote;
         if (notes.length) out += "\n\n" + pluralize(notes.length, "note") + " to review (opening list).";
         alert(out);
         if (notes.length || failed.length) {
@@ -1433,55 +1436,74 @@
         }
     }
 
-    // Put previews back: purchased clips (selected, or everything in the Purchased folder) revert
-    // to the preview they replaced, using the swap record, else the same filename matching as swap.
+    // Put previews back, driven by the selection (no confirmation: the swap record says what was swapped).
+    //   - selected purchased clips revert to the preview they replaced
+    //   - selected previews revert every purchased clip that replaced them
+    //   - nothing selected: every clip in the Purchased folder
+    // The record on each purchased clip is used first; filename matching is only a fallback.
     function swapBackToPreviews() {
         if (!app.project) return;
-        var all = collectProjectItems(isFileFootage), previewPool = [], purchased = [], i;
+        var all = collectProjectItems(isFileFootage), previewPool = [], purchasedPool = [], i, k;
         for (i = 0; i < all.length; i++) {
-            if (isInFolderNamed(all[i], PURCHASED_FOLDER)) purchased.push(all[i]);
+            if (isInFolderNamed(all[i], PURCHASED_FOLDER) || getSwapRecords(all[i]).length) purchasedPool.push(all[i]);
             else if (isPreviewFootage(all[i])) previewPool.push(all[i]);
         }
 
-        var sel = getSelectedFootage(), cands = [];
+        function projectItemForPath(path) {
+            for (var a = 0; a < all.length; a++) if (all[a].file.fsName === path) return all[a];
+            return null;
+        }
+
+        var pairs = [], problems = [], seen = {};
+        function addPair(purchased, preview) {
+            if (seen[purchased.id]) return;
+            seen[purchased.id] = true;
+            pairs.push({ target: purchased, replacement: preview, via: "swap record" });
+        }
+
+        // purchased clip -> its preview
+        function revertPurchased(clip) {
+            var recs = getSwapRecords(clip), preview = null;
+            for (var r = 0; r < recs.length && !preview; r++) preview = projectItemForPath(recs[r]);
+            if (!preview && !recs.length) {
+                var mt = matchPairs([clip], previewPool);
+                if (mt.pairs.length) { preview = mt.pairs[0].replacement; }
+            }
+            if (preview) addPair(clip, preview);
+            else problems.push(shortName(clip) + (recs.length ? " (its preview isn't in the project any more)" : " (no swap record and no filename match)"));
+        }
+
+        // preview -> every purchased clip that replaced it
+        function revertPreview(preview) {
+            var found = false;
+            for (var c = 0; c < purchasedPool.length; c++) {
+                var recs = getSwapRecords(purchasedPool[c]);
+                for (var r = 0; r < recs.length; r++) {
+                    if (recs[r] === preview.file.fsName) { addPair(purchasedPool[c], preview); found = true; }
+                }
+            }
+            if (!found) {
+                var mt = matchPairs([preview], purchasedPool);   // no record: fall back to filename matching
+                if (mt.pairs.length) { addPair(mt.pairs[0].replacement, preview); found = true; }
+            }
+            if (!found) problems.push(shortName(preview) + " (nothing was swapped in for it)");
+        }
+
+        var sel = getSelectedFootage();
         if (sel.length) {
             for (i = 0; i < sel.length; i++) {
-                if (isInFolderNamed(sel[i], PURCHASED_FOLDER) || getSwapRecords(sel[i]).length) cands.push(sel[i]);
+                var isPurchased = false;
+                for (k = 0; k < purchasedPool.length; k++) if (purchasedPool[k].id === sel[i].id) { isPurchased = true; break; }
+                if (isPurchased) revertPurchased(sel[i]); else revertPreview(sel[i]);
             }
-        } else cands = purchased;
-        if (!cands.length) {
-            alert("No purchased clips to swap back.\n\nSelect the purchased clips, or keep them in a '" + PURCHASED_FOLDER + "' folder.");
-            return;
+        } else {
+            for (i = 0; i < purchasedPool.length; i++) revertPurchased(purchasedPool[i]);
         }
 
-        var pairs = [], problems = [];
-        for (i = 0; i < cands.length; i++) {
-            var preview = null, recs = getSwapRecords(cands[i]);
-            for (var r = 0; r < recs.length && !preview; r++) {
-                for (var a = 0; a < all.length; a++) if (all[a].file.fsName === recs[r]) { preview = all[a]; break; }
-            }
-            if (!preview && !recs.length) {
-                var mt = matchPairs([cands[i]], previewPool);
-                if (mt.pairs.length) preview = mt.pairs[0].replacement;
-            }
-            if (preview) pairs.push({ target: cands[i], replacement: preview });
-            else problems.push(shortName(cands[i]) + (recs.length ? " (its preview isn't in the project any more)" : " (no swap record and no filename match)"));
-        }
         if (!pairs.length) {
-            alert("Couldn't find the previews for these clips:\n" + problems.slice(0, 8).join("\n"));
+            alert(problems.length ? "Nothing to swap back:\n" + problems.slice(0, 8).join("\n")
+                                  : "No purchased clips found to swap back.\n\nSelect purchased clips or their previews, or keep purchased clips in a '" + PURCHASED_FOLDER + "' folder.");
             return;
-        }
-
-        var previewedBack = false;
-        if (ui.optPreview.value) {
-            var chosenBack = confirmPairsDialog(pairs, {
-                title: "Confirm swap back", okLabel: "Swap Back", fromLabel: "Purchased  ", toLabel: "Preview  ",
-                intro: "Untick any clip you don't want to revert. Each purchased clip will go back to the preview on the right."
-            });
-            if (!chosenBack) return;
-            if (!chosenBack.length) { alert("Nothing selected."); return; }
-            pairs = chosenBack;
-            previewedBack = true;
         }
 
         var mode = getSwapMode(), index = buildLayerIndex(), plan = [];
@@ -1490,12 +1512,9 @@
         }
         executePlan(plan, mode, {
             undoName: "Swap Back to Previews",
-            confirmed: previewedBack,
-            question: function (jobs, clips, modeText) {
-                return "Put " + pluralize(jobs, "layer") + " (" + modeText + ") back to the preview for " + pluralize(clips, "purchased clip") + "?";
-            },
-            extraText: problems.length ? "\n" + pluralize(problems.length, "clip") + " skipped: " + problems.slice(0, 4).join("; ") : "",
-            doneVerb: "Reverted"
+            silent: true,
+            doneVerb: "Reverted",
+            doneNote: problems.length ? pluralize(problems.length, "clip") + " skipped:\n" + problems.slice(0, 6).join("\n") : ""
         });
     }
 

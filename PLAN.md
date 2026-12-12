@@ -1,6 +1,6 @@
 # StockBoy – status & plan
 
-## What exists (`StockBoy.jsx`, v0.5)
+## What exists (`StockBoy.jsx`, v0.6)
 | Step | Status |
 |---|---|
 | 1 Precomp (HD/4K) | Working (untested in AE) |
@@ -84,7 +84,10 @@ Resolution-change handling (v0.4, on by default, three checkboxes):
 - Dry-run summary says how many layers have masks, effects or scale keyframes; afterwards a notes window lists every layer that needs a manual look (expressions on scale/anchor/masks are skipped, not guessed at).
 Known gaps: effect property names are matched by English display name (other AE languages won't auto-fix); effect point params, layer styles, expressions that use `sourceRectAtTime`, and track-matte layers aren't adjusted; layer position is assumed to already be right on screen.
 
-Still to do for swap: trim/duration mismatch handling, "swap back" to previews, per-pair manual override for ambiguous matches, folder-import option (whole folder, not just files), settings memory.
+Swap back (v0.6): "Swap Back to Previews" reverts purchased clips (selected, or everything in the `Purchased` folder) using the same mode radios and rescale/mask/effect options, so a round trip returns scale to its original values. Each swap writes a line `StockBoy preview=<path>` to the purchased item's project comment, so the record survives save/reopen; without one it falls back to filename matching. In precomp mode the layers go back to the footage precomp. Previews no longer in the project are skipped and listed (re-importing them automatically is a possible follow-up). Swap and swap-back share one dry-run/apply path (`executePlan`) and are each a single undo step.
+Duration/timing checks (v0.6, in the dry-run summary and the post-swap notes): purchased clip shorter than the source range the layer plays (accounts for layer start, trim and stretch) is a WARNING with the number of seconds missing; duration differing by more than 10% (different cut or speed); frame-rate mismatch; time remapping on (checked by eye, not computed). Stills are skipped. Clips that are longer are not extended or trimmed automatically.
+
+Still to do for swap: per-pair manual override for ambiguous matches, folder-import option (whole folder, not just files), settings memory.
 
 **Phase 3 – Report upgrades**
 - Group by provider, flag missing links, status column from labels, CSV option.

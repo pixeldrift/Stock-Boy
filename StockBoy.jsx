@@ -10,7 +10,7 @@
 
 (function (thisObj) {
 
-    var VERSION = "0.5";
+    var VERSION = "0.6";
     var TAG_SEPARATOR = " - ";
 
     // =====================================================================
@@ -65,6 +65,7 @@
     ui.precompButton.onClick = precompFootage;
     ui.tagSourceButton.onClick = tagFootageSource;
     ui.replaceFootageButton.onClick = replaceFootage;
+    ui.swapBackButton.onClick = swapBackToPreviews;
     ui.reportButton.onClick = reportFootage;
 
     if (ui.win instanceof Window) {
@@ -143,6 +144,8 @@
         optMasks.value = true;
         var optEffects = s3.add("checkbox", undefined, "Scale effect sizes (shadow, blur, glow...)");
         optEffects.value = false;
+        var swapBackButton = s3.add("button", undefined, "Swap Back to Previews");
+        swapBackButton.alignment = ["center", "top"];
         optRescale.onClick = function () { optMasks.enabled = optEffects.enabled = optRescale.value; };
 
         // 4: Report
@@ -162,6 +165,7 @@
             tagSourceButton: tagSourceButton,
             stockSourcesList: stockSourcesList,
             replaceFootageButton: replaceFootageButton,
+            swapBackButton: swapBackButton,
             radioSwapFootage: radioSwapFootage,
             radioSwapInside: radioSwapInside,
             radioSwapPrecomp: radioSwapPrecomp,
@@ -913,25 +917,52 @@
         return { layers: layers, precompsByFootage: precompsByFootage };
     }
 
-    // Layers to change for one preview clip, with the footprint needed to rescale.
-    function jobsFor(mode, target, index) {
+    // Layers to change when `replacement` takes the place of preview `target`, with the
+    // footprint (effW/effH) of the old source and of the new content (newW/newH, optional).
+    function jobsFor(mode, target, replacement, index) {
         var jobs = [], i;
         if (mode === "footage" || mode === "inside") {
             for (i = 0; i < index.layers.length; i++) {
                 var e = index.layers[i];
                 if (e.srcId !== target.id) continue;
                 if ((mode === "inside") !== e.inPrecomp) continue;
-                jobs.push({ comp: e.comp, layer: e.layer, effW: target.width, effH: target.height });
+                jobs.push({ comp: e.comp, layer: e.layer, effW: target.width, effH: target.height, newSource: replacement });
             }
         } else {
             var pres = index.precompsByFootage[target.id] || [];
             for (var p = 0; p < pres.length; p++) {
-                var inner = pres[p].layer(1), s = inner.transform.scale.value;
-                var effW = target.width * Math.abs(s[0]) / 100, effH = target.height * Math.abs(s[1]) / 100;
+                var inner = pres[p].layer(1), sc = inner.transform.scale.value;
+                var effW = target.width * Math.abs(sc[0]) / 100, effH = target.height * Math.abs(sc[1]) / 100;
                 for (i = 0; i < index.layers.length; i++) {
                     if (index.layers[i].srcId !== pres[p].id) continue;
-                    jobs.push({ comp: index.layers[i].comp, layer: index.layers[i].layer, effW: effW, effH: effH });
+                    jobs.push({ comp: index.layers[i].comp, layer: index.layers[i].layer, effW: effW, effH: effH, newSource: replacement });
                 }
+            }
+        }
+        return jobs;
+    }
+
+    // Reverse of jobsFor: layers showing purchased clip `purchased` go back to `preview`
+    // (or, in precomp mode, back to the footage precomp that wrapped the preview).
+    function jobsBack(mode, purchased, preview, index) {
+        var jobs = [], i, e;
+        if (mode === "footage" || mode === "inside") {
+            for (i = 0; i < index.layers.length; i++) {
+                e = index.layers[i];
+                if (e.srcId !== purchased.id) continue;
+                if ((mode === "inside") !== e.inPrecomp) continue;
+                jobs.push({ comp: e.comp, layer: e.layer, effW: purchased.width, effH: purchased.height, newSource: preview });
+            }
+        } else {
+            var pres = index.precompsByFootage[preview.id] || [];
+            if (!pres.length) return jobs;
+            var sc = pres[0].layer(1).transform.scale.value;
+            var newW = preview.width * Math.abs(sc[0]) / 100, newH = preview.height * Math.abs(sc[1]) / 100;
+            for (i = 0; i < index.layers.length; i++) {
+                e = index.layers[i];
+                if (e.srcId !== purchased.id || e.inPrecomp) continue;
+                jobs.push({ comp: e.comp, layer: e.layer, effW: purchased.width, effH: purchased.height,
+                            newSource: pres[0], newW: newW, newH: newH });
             }
         }
         return jobs;
@@ -978,11 +1009,50 @@
         if (others) notes.push(pluralize(others, "other effect") + " - spot check");
     }
 
+    // ---- Duration / timing checks --------------------------------------
+    function secs(n) { return round2(n) + "s"; }
+
+    // t: { inPoint, outPoint, startTime, stretch, timeRemap, oldDur, newDur, oldFps, newFps }
+    // Returns [{ kind: "short" | "differs" | "remap" | "fps", text }]. Stills (duration 0) are skipped.
+    function durationIssues(t) {
+        var out = [];
+        if (t.timeRemap) out.push({ kind: "remap", text: "time remapping is on - check the timing by eye" });
+        if (t.newDur > 0 && t.oldDur > 0) {
+            var frame = t.newFps > 0 ? 1 / t.newFps : 1 / 24;
+            var needed = (t.outPoint - t.startTime) * 100 / Math.abs(t.stretch || 100);
+            if (!t.timeRemap && needed > t.newDur + frame) {
+                out.push({ kind: "short", text: "purchased clip is " + secs(t.newDur) + " but this layer plays source up to " +
+                           secs(needed) + " - the last " + secs(needed - t.newDur) + " will be missing" });
+            } else if (Math.abs(t.newDur - t.oldDur) / t.oldDur > 0.1) {
+                out.push({ kind: "differs", text: "duration differs (was " + secs(t.oldDur) + ", now " + secs(t.newDur) +
+                           ") - check it's the same cut and speed" });
+            }
+        }
+        if (t.oldFps > 0 && t.newFps > 0 && Math.abs(t.oldFps - t.newFps) > 0.01) {
+            out.push({ kind: "fps", text: "frame rate differs (was " + round2(t.oldFps) + ", now " + round2(t.newFps) + ")" });
+        }
+        return out;
+    }
+
+    function timingIssuesForJob(job) {
+        var layer = job.layer, old = layer.source, nw = job.newSource, remap = false;
+        try { remap = layer.timeRemapEnabled; } catch (e) { /* not an AV layer */ }
+        return durationIssues({
+            inPoint: layer.inPoint, outPoint: layer.outPoint, startTime: layer.startTime, stretch: layer.stretch,
+            timeRemap: remap, oldDur: old.duration, newDur: nw.duration, oldFps: old.frameRate, newFps: nw.frameRate
+        });
+    }
+
     // Swap one layer's source and (optionally) carry its look across to the new resolution.
-    function swapLayer(job, newSource, opts) {
-        var layer = job.layer, tr = layer.transform, old = layer.source, notes = [];
+    // job.newSource is the replacement; job.newW/newH override its content footprint (precomp round-trips).
+    function swapLayer(job, opts) {
+        var layer = job.layer, tr = layer.transform, old = layer.source, newSource = job.newSource, notes = [];
+        var newW = job.newW || newSource.width, newH = job.newH || newSource.height;
         var oldC = [old.width / 2, old.height / 2], newC = [newSource.width / 2, newSource.height / 2];
-        var k = computeFactor(job.effW, job.effH, newSource.width, newSource.height);
+        var k = computeFactor(job.effW, job.effH, newW, newH);
+
+        var timing = timingIssuesForJob(job);
+        for (var t = 0; t < timing.length; t++) notes.push((timing[t].kind === "short" ? "WARNING: " : "") + timing[t].text);
 
         layer.replaceSource(newSource, true);
         if (!opts.rescale) return notes;
@@ -999,6 +1069,44 @@
         if (opts.masks) adjustMasks(layer, k, oldC, newC, notes);
         adjustEffects(layer, k, opts.effects, notes);
         return notes;
+    }
+
+    // ---- Swap records (stored in the purchased item's project comment, so they survive save/reopen)
+    var RECORD_TAG = "StockBoy preview=";
+
+    function addSwapRecord(item, previewPath) {
+        var c = item.comment || "";
+        if (c.indexOf(RECORD_TAG + previewPath) !== -1) return;
+        item.comment = c + (c ? "\n" : "") + RECORD_TAG + previewPath;
+    }
+
+    function getSwapRecords(item) {
+        var lines = (item.comment || "").split(/\r\n|\r|\n/), out = [];
+        for (var i = 0; i < lines.length; i++) {
+            if (lines[i].indexOf(RECORD_TAG) === 0) out.push(lines[i].substring(RECORD_TAG.length));
+        }
+        return out;
+    }
+
+    // Dry-run timing check: counts and the worst offenders. Returns "" when everything lines up.
+    function describeTiming(plan) {
+        var counts = { short: 0, differs: 0, remap: 0, fps: 0 }, shortList = [];
+        for (var p = 0; p < plan.length; p++) {
+            for (var j = 0; j < plan[p].jobs.length; j++) {
+                var job = plan[p].jobs[j], issues = timingIssuesForJob(job);
+                for (var i = 0; i < issues.length; i++) {
+                    counts[issues[i].kind]++;
+                    if (issues[i].kind === "short" && shortList.length < 4) shortList.push("  " + job.comp.name + " / " + job.layer.name + ": " + issues[i].text);
+                }
+            }
+        }
+        var out = "";
+        if (counts.short) out += "WARNING - " + pluralize(counts.short, "layer") + " use more footage than the new clip has:\n" + shortList.join("\n") +
+                                 (counts.short > shortList.length ? "\n  ...and " + (counts.short - shortList.length) + " more" : "") + "\n\n";
+        if (counts.differs) out += pluralize(counts.differs, "layer") + " swap to a clip with a noticeably different duration.\n";
+        if (counts.fps) out += pluralize(counts.fps, "layer") + " swap to a clip with a different frame rate.\n";
+        if (counts.remap) out += pluralize(counts.remap, "layer") + " use time remapping - check their timing afterwards.\n";
+        return out ? out + "\n" : "";
     }
 
     // One-line-per-topic summary of what the swap will touch beyond the source itself.
@@ -1022,12 +1130,13 @@
                 }
             }
         }
-        if (!opts.rescale) return "Rescale is OFF: layers keep their scale numbers, so the new clip's on-screen size will change.";
+        var timing = describeTiming(plan);
+        if (!opts.rescale) return timing + "Rescale is OFF: layers keep their scale numbers, so the new clip's on-screen size will change.";
         var lines = ["Layer scale/anchor will be adjusted to keep the on-screen size" + (anim ? " (" + pluralize(anim, "layer") + " have scale keyframes, which will be converted)." : ".")];
         if (masks) lines.push(opts.masks ? pluralize(masks, "layer") + " with masks will be re-fitted." : pluralize(masks, "layer") + " have masks and will NOT be re-fitted.");
         if (fx) lines.push(opts.effects ? pluralize(fx, "layer") + " have size-dependent effects that will be scaled." : pluralize(fx, "layer") + " have size-dependent effects (shadow/blur/glow...) - NOT adjusted, they'll be listed afterwards.");
         if (warnFx) lines.push(pluralize(warnFx, "layer") + " have effects that depend on layer size and need a manual check.");
-        return lines.join("\n");
+        return timing + lines.join("\n");
     }
 
     function shortName(item) { return safeDecode(item.file.name); }
@@ -1063,62 +1172,131 @@
 
         var mode = getSwapMode();
         var index = buildLayerIndex();
-        var plan = [], totalJobs = 0;
+        var plan = [];
         for (var i = 0; i < result.pairs.length; i++) {
-            var jobs = jobsFor(mode, result.pairs[i].target, index);
-            plan.push({ pair: result.pairs[i], jobs: jobs });
-            totalJobs += jobs.length;
+            plan.push({ pair: result.pairs[i],
+                        jobs: jobsFor(mode, result.pairs[i].target, result.pairs[i].replacement, index) });
         }
+
+        var left = "";
+        if (result.unmatched.length) left += "\n" + pluralize(result.unmatched.length, "preview") + " with no purchased match will be left alone.";
+        if (result.ambiguous.length) left += "\n" + pluralize(result.ambiguous.length, "preview") + " matched several purchased clips and will be left alone.";
+
+        executePlan(plan, mode, {
+            undoName: "Swap with Purchased",
+            question: function (jobs, clips, modeText) {
+                return "Swap " + pluralize(jobs, "layer") + " (" + modeText + ") for " + pluralize(clips, "purchased clip") + "?";
+            },
+            extraText: left,
+            doneVerb: "Swapped",
+            afterPair: function (pair) {
+                try { pair.replacement.label = PURCHASED_LABEL; } catch (e) { /* label is cosmetic */ }
+                addSwapRecord(pair.replacement, pair.target.file.fsName);
+            }
+        });
+    }
+
+    // Shared by swap and swap-back: dry-run summary, confirm, apply in one undo group, report.
+    function executePlan(plan, mode, cfg) {
+        var totalJobs = 0, i;
+        for (i = 0; i < plan.length; i++) totalJobs += plan[i].jobs.length;
         if (!totalJobs) {
-            alert("Matched " + pluralize(result.pairs.length, "clip") + ", but nothing in the project uses them in the chosen swap mode.\n" +
-                  "Try another mode.");
+            alert("Found the clips, but nothing in the project uses them in the chosen mode.\nTry another mode.");
             return;
         }
 
-        // Dry-run summary
-        var modeText = { footage: "footage layers", inside: "layers inside footage precomps", precomp: "precomps (replaced by the clip itself)" }[mode];
-        var msg = "Swap " + pluralize(totalJobs, "layer") + " (" + modeText + ") for " + pluralize(plan.length, "purchased clip") + "?\n\n";
+        var modeText = { footage: "footage layers", inside: "layers inside footage precomps", precomp: "precomps and the clip itself" }[mode];
+        var msg = cfg.question(totalJobs, plan.length, modeText) + "\n\n";
         for (var m = 0; m < plan.length && m < 10; m++) {
             msg += shortName(plan[m].pair.target) + "  ->  " + shortName(plan[m].pair.replacement) + "  (" + pluralize(plan[m].jobs.length, "layer") + ")\n";
         }
         if (plan.length > 10) msg += "...and " + (plan.length - 10) + " more\n";
-        if (result.unmatched.length) msg += "\n" + pluralize(result.unmatched.length, "preview") + " with no purchased match will be left alone.";
-        if (result.ambiguous.length) msg += "\n" + pluralize(result.ambiguous.length, "preview") + " matched several purchased clips and will be left alone.";
-        var opts0 = { rescale: ui.optRescale.value, masks: ui.optMasks.value, effects: ui.optEffects.value };
-        msg += "\n\n" + describeLayerWork(plan, opts0);
+        msg += (cfg.extraText || "") + "\n\n";
+        var opts = { rescale: ui.optRescale.value, masks: ui.optMasks.value, effects: ui.optEffects.value };
+        msg += describeLayerWork(plan, opts);
         if (!confirm(msg)) return;
 
-        // Apply
-        var opts = { rescale: ui.optRescale.value, masks: ui.optMasks.value, effects: ui.optEffects.value };
         var done = 0, failed = [], notes = [];
-        app.beginUndoGroup("Swap with Purchased");
+        app.beginUndoGroup(cfg.undoName);
         try {
             for (var p = 0; p < plan.length; p++) {
-                var rep = plan[p].pair.replacement;
                 for (var j = 0; j < plan[p].jobs.length; j++) {
                     var job = plan[p].jobs[j];
                     try {
-                        var jobNotes = swapLayer(job, rep, opts);
+                        var jobNotes = swapLayer(job, opts);
                         for (var n = 0; n < jobNotes.length; n++) notes.push(job.comp.name + " / " + job.layer.name + ": " + jobNotes[n]);
                         done++;
                     } catch (err) {
                         failed.push(job.comp.name + " / " + job.layer.name + ": " + err.message);
                     }
                 }
-                try { rep.label = PURCHASED_LABEL; } catch (e2) { /* label is cosmetic */ }
+                if (cfg.afterPair) cfg.afterPair(plan[p].pair);
             }
         } finally {
             app.endUndoGroup();
         }
 
-        var out = "Swapped " + pluralize(done, "layer") + ".";
+        var out = cfg.doneVerb + " " + pluralize(done, "layer") + ".";
         if (!opts.rescale) out += "\nOn-screen size was NOT preserved (rescale is off).";
         if (failed.length) out += "\n\nFailed (" + failed.length + "):\n" + failed.slice(0, 8).join("\n");
         if (notes.length) out += "\n\n" + pluralize(notes.length, "note") + " to review (opening list).";
         alert(out);
         if (notes.length || failed.length) {
-            showTextWindow("Swap notes", "Check these layers after the swap:", failed.concat(notes).join("\n"), false, notes.length + failed.length);
+            showTextWindow("Swap notes", "Check these layers:", failed.concat(notes).join("\n"), false);
         }
+    }
+
+    // Put previews back: purchased clips (selected, or everything in the Purchased folder) revert
+    // to the preview they replaced, using the swap record, else the same filename matching as swap.
+    function swapBackToPreviews() {
+        if (!app.project) return;
+        var all = collectProjectItems(isFileFootage), previewPool = [], purchased = [], i;
+        for (i = 0; i < all.length; i++) {
+            if (isInFolderNamed(all[i], PURCHASED_FOLDER)) purchased.push(all[i]);
+            else if (isPreviewFootage(all[i])) previewPool.push(all[i]);
+        }
+
+        var sel = getSelectedFootage(), cands = [];
+        if (sel.length) {
+            for (i = 0; i < sel.length; i++) {
+                if (isInFolderNamed(sel[i], PURCHASED_FOLDER) || getSwapRecords(sel[i]).length) cands.push(sel[i]);
+            }
+        } else cands = purchased;
+        if (!cands.length) {
+            alert("No purchased clips to swap back.\n\nSelect the purchased clips, or keep them in a '" + PURCHASED_FOLDER + "' folder.");
+            return;
+        }
+
+        var pairs = [], problems = [];
+        for (i = 0; i < cands.length; i++) {
+            var preview = null, recs = getSwapRecords(cands[i]);
+            for (var r = 0; r < recs.length && !preview; r++) {
+                for (var a = 0; a < all.length; a++) if (all[a].file.fsName === recs[r]) { preview = all[a]; break; }
+            }
+            if (!preview && !recs.length) {
+                var mt = matchPairs([cands[i]], previewPool);
+                if (mt.pairs.length) preview = mt.pairs[0].replacement;
+            }
+            if (preview) pairs.push({ target: cands[i], replacement: preview });
+            else problems.push(shortName(cands[i]) + (recs.length ? " (its preview isn't in the project any more)" : " (no swap record and no filename match)"));
+        }
+        if (!pairs.length) {
+            alert("Couldn't find the previews for these clips:\n" + problems.slice(0, 8).join("\n"));
+            return;
+        }
+
+        var mode = getSwapMode(), index = buildLayerIndex(), plan = [];
+        for (i = 0; i < pairs.length; i++) {
+            plan.push({ pair: pairs[i], jobs: jobsBack(mode, pairs[i].target, pairs[i].replacement, index) });
+        }
+        executePlan(plan, mode, {
+            undoName: "Swap Back to Previews",
+            question: function (jobs, clips, modeText) {
+                return "Put " + pluralize(jobs, "layer") + " (" + modeText + ") back to the preview for " + pluralize(clips, "purchased clip") + "?";
+            },
+            extraText: problems.length ? "\n" + pluralize(problems.length, "clip") + " skipped: " + problems.slice(0, 4).join("; ") : "",
+            doneVerb: "Reverted"
+        });
     }
 
     // =====================================================================

@@ -10,7 +10,7 @@
 
 (function (thisObj) {
 
-    var VERSION = "0.6";
+    var VERSION = "0.7";
     var TAG_SEPARATOR = " - ";
 
     // =====================================================================
@@ -144,6 +144,8 @@
         optMasks.value = true;
         var optEffects = s3.add("checkbox", undefined, "Scale effect sizes (shadow, blur, glow...)");
         optEffects.value = false;
+        var optPreview = s3.add("checkbox", undefined, "Preview results first");
+        optPreview.value = true;
         var swapBackButton = s3.add("button", undefined, "Swap Back to Previews");
         swapBackButton.alignment = ["center", "top"];
         optRescale.onClick = function () { optMasks.enabled = optEffects.enabled = optRescale.value; };
@@ -169,6 +171,7 @@
             radioSwapFootage: radioSwapFootage,
             radioSwapInside: radioSwapInside,
             radioSwapPrecomp: radioSwapPrecomp,
+            optPreview: optPreview,
             optRescale: optRescale,
             optMasks: optMasks,
             optEffects: optEffects,
@@ -684,7 +687,7 @@
             }
 
             if (distinct.length === 1) {
-                pairs.push({ target: targets[t], replacement: replacements[distinct[0]] });
+                pairs.push({ target: targets[t], replacement: replacements[distinct[0]], via: byId.length ? "asset ID" : "filename" });
                 used[distinct[0]] = true;
             } else if (distinct.length > 1) ambiguous.push(targets[t]);
             else unmatched.push(targets[t]);
@@ -1158,8 +1161,8 @@
         // One clip vs one clip with no recognisable link: let the user pair them by hand.
         if (!result.pairs.length && sets.targets.length === 1 && sets.replacements.length === 1 &&
             sets.targets[0].file.fsName !== sets.replacements[0].file.fsName &&
-            confirm("Couldn't match these automatically. Swap them anyway?\n\n" +
-                    shortName(sets.targets[0]) + "  ->  " + shortName(sets.replacements[0]))) {
+            (ui.optPreview.value || confirm("Couldn't match these automatically. Swap them anyway?\n\n" +
+                    shortName(sets.targets[0]) + "  ->  " + shortName(sets.replacements[0])))) {
             result.pairs.push({ target: sets.targets[0], replacement: sets.replacements[0] });
             result.unmatched = [];
         }
@@ -1168,6 +1171,18 @@
             alert("No preview could be matched to a purchased clip.\n\nClips are paired by the asset ID in the filename, " +
                   "or by an identical name once words like 'preview' and '4K' are ignored.");
             return;
+        }
+
+        var previewed = false;
+        if (ui.optPreview.value) {
+            var chosen = confirmPairsDialog(result.pairs, {
+                title: "Confirm matches", okLabel: "Swap", fromLabel: "Preview  ", toLabel: "Purchased  ",
+                intro: "Untick any pair that isn't a good match. Each preview will be replaced by the clip on the right."
+            });
+            if (!chosen) return;
+            if (!chosen.length) { alert("No matches selected."); return; }
+            result.pairs = chosen;
+            previewed = true;
         }
 
         var mode = getSwapMode();
@@ -1184,6 +1199,7 @@
 
         executePlan(plan, mode, {
             undoName: "Swap with Purchased",
+            confirmed: previewed,
             question: function (jobs, clips, modeText) {
                 return "Swap " + pluralize(jobs, "layer") + " (" + modeText + ") for " + pluralize(clips, "purchased clip") + "?";
             },
@@ -1196,6 +1212,171 @@
         });
     }
 
+    // ---- "Preview results first" dialog ----------------------------------
+    var THUMB_W = 96, THUMB_H = 54, ROWS_PER_PAGE = 5, MAX_THUMB_PAIRS = 30;
+    var thumbsSupported = true;
+
+    // Renders one frame of a clip to a small PNG via a throwaway comp. Returns a File or null.
+    function makeThumbnail(item) {
+        if (!thumbsSupported) return null;
+        var comp = null, f = null;
+        try {
+            var dur = item.duration > 0 ? item.duration : 1;
+            comp = app.project.items.addComp("stockboy_thumb", THUMB_W * 2, THUMB_H * 2, 1, dur, 24);
+            if (typeof comp.saveFrameToPng !== "function") { thumbsSupported = false; return null; }
+            var layer = comp.layers.add(item);
+            var fit = 100 * Math.min(comp.width / item.width, comp.height / item.height);
+            layer.transform.scale.setValue([fit, fit]);
+            f = new File(Folder.temp.fsName + "/stockboy_thumb_" + item.id + ".png");
+            comp.saveFrameToPng(dur / 2, f);
+            return f.exists ? f : null;
+        } catch (e) {
+            return null;
+        } finally {
+            if (comp) { try { comp.remove(); } catch (e2) { /* already gone */ } }
+        }
+    }
+
+    function clipInfo(item) {
+        return item.width + "x" + item.height + (item.duration > 0 ? "  " + round2(item.duration) + "s" : "  still");
+    }
+
+    // Shows each proposed pair (current clip -> its replacement) with thumbnails and a checkbox.
+    // cfg: { title, intro, okLabel, fromLabel, toLabel }. Returns the ticked pairs, or null if cancelled.
+    function confirmPairsDialog(pairs, cfg) {
+        var thumbs = [], i;
+        var wait = new Window("palette", "StockBoy");
+        wait.add("statictext", undefined, "Building previews...");
+        wait.show();
+        wait.update();
+        app.beginUndoGroup("Build match previews");
+        try {
+            for (i = 0; i < pairs.length; i++) {
+                if (i < MAX_THUMB_PAIRS) thumbs.push({ a: makeThumbnail(pairs[i].target), b: makeThumbnail(pairs[i].replacement) });
+                else thumbs.push({ a: null, b: null });
+            }
+        } finally {
+            app.endUndoGroup();
+            wait.close();
+        }
+
+        var checked = [];
+        for (i = 0; i < pairs.length; i++) checked.push(true);
+        var page = 0, pages = Math.ceil(pairs.length / ROWS_PER_PAGE);
+
+        var dlg = new Window("dialog", cfg.title);
+        dlg.orientation = "column";
+        dlg.alignChildren = ["fill", "top"];
+        dlg.margins = 16;
+        dlg.spacing = 10;
+        dlg.add("statictext", undefined, cfg.intro);
+
+        var body = dlg.add("group");
+        body.orientation = "column";
+        body.alignChildren = ["fill", "top"];
+        body.spacing = 8;
+
+        var nav = dlg.add("group");
+        nav.alignment = "fill";
+        var prevBtn = nav.add("button", undefined, "<");
+        var pageLabel = nav.add("statictext", undefined, "");
+        pageLabel.preferredSize.width = 90;
+        var nextBtn = nav.add("button", undefined, ">");
+        var allBtn = nav.add("button", undefined, "Select All");
+        var noneBtn = nav.add("button", undefined, "Select None");
+        prevBtn.preferredSize.width = nextBtn.preferredSize.width = 30;
+        var countLabel = dlg.add("statictext", undefined, "");
+        countLabel.preferredSize.width = 400;
+
+        var btns = dlg.add("group");
+        btns.alignment = "right";
+        var okBtn = btns.add("button", undefined, cfg.okLabel, { name: "ok" });
+        btns.add("button", undefined, "Cancel", { name: "cancel" });
+
+        function selectedCount() {
+            var n = 0;
+            for (var c = 0; c < checked.length; c++) if (checked[c]) n++;
+            return n;
+        }
+
+        function refreshStatus() {
+            var n = selectedCount();
+            countLabel.text = n + " of " + pairs.length + " selected";
+            okBtn.enabled = n > 0;
+            pageLabel.text = "Page " + (page + 1) + " of " + pages;
+            prevBtn.enabled = page > 0;
+            nextBtn.enabled = page < pages - 1;
+        }
+
+        function addClipCell(row, item, thumb, label) {
+            var cell = row.add("group");
+            cell.orientation = "row";
+            cell.alignChildren = ["left", "center"];
+            cell.spacing = 8;
+            if (thumb) {
+                var img = cell.add("image", undefined, thumb);
+                img.preferredSize = [THUMB_W, THUMB_H];
+            } else {
+                var ph = cell.add("statictext", undefined, "no preview", { truncate: "end" });
+                ph.preferredSize = [THUMB_W, THUMB_H];
+            }
+            var col = cell.add("group");
+            col.orientation = "column";
+            col.alignChildren = ["left", "top"];
+            col.spacing = 2;
+            var nm = col.add("statictext", undefined, shortName(item), { truncate: "middle" });
+            nm.preferredSize.width = 170;
+            var info = col.add("statictext", undefined, label + clipInfo(item), { truncate: "end" });
+            info.preferredSize.width = 170;
+        }
+
+        function addRow(idx) {
+            var row = body.add("group");
+            row.orientation = "row";
+            row.alignChildren = ["left", "center"];
+            row.spacing = 10;
+            var cb = row.add("checkbox", undefined, "");
+            cb.value = checked[idx];
+            cb.onClick = function () { checked[idx] = cb.value; refreshStatus(); };
+            addClipCell(row, pairs[idx].target, thumbs[idx].a, cfg.fromLabel);
+            var mid = row.add("group");
+            mid.orientation = "column";
+            mid.alignChildren = ["center", "center"];
+            mid.spacing = 0;
+            var arrow = mid.add("statictext", undefined, "→");
+            try { arrow.graphics.font = ScriptUI.newFont("dialog", "BOLD", 22); } catch (e) { /* default font */ }
+            var via = mid.add("statictext", undefined, pairs[idx].via ? "by " + pairs[idx].via : "", { truncate: "end" });
+            via.preferredSize.width = 70;
+            via.justify = "center";
+            addClipCell(row, pairs[idx].replacement, thumbs[idx].b, cfg.toLabel);
+        }
+
+        function renderPage() {
+            while (body.children.length) body.remove(body.children[0]);
+            var first = page * ROWS_PER_PAGE, last = Math.min(pairs.length, first + ROWS_PER_PAGE);
+            for (var r = first; r < last; r++) addRow(r);
+            refreshStatus();
+            dlg.layout.layout(true);
+        }
+
+        prevBtn.onClick = function () { if (page > 0) { page--; renderPage(); } };
+        nextBtn.onClick = function () { if (page < pages - 1) { page++; renderPage(); } };
+        allBtn.onClick = function () { for (var a = 0; a < checked.length; a++) checked[a] = true; renderPage(); };
+        noneBtn.onClick = function () { for (var a = 0; a < checked.length; a++) checked[a] = false; renderPage(); };
+
+        renderPage();
+        var accepted = dlg.show() === 1;
+
+        for (i = 0; i < thumbs.length; i++) {
+            try { if (thumbs[i].a) thumbs[i].a.remove(); if (thumbs[i].b) thumbs[i].b.remove(); } catch (e3) { /* temp file */ }
+        }
+        if (!accepted) return null;
+
+        var chosen = [];
+        for (i = 0; i < pairs.length; i++) if (checked[i]) chosen.push(pairs[i]);
+        return chosen;
+    }
+
     // Shared by swap and swap-back: dry-run summary, confirm, apply in one undo group, report.
     function executePlan(plan, mode, cfg) {
         var totalJobs = 0, i;
@@ -1205,16 +1386,22 @@
             return;
         }
 
-        var modeText = { footage: "footage layers", inside: "layers inside footage precomps", precomp: "precomps and the clip itself" }[mode];
-        var msg = cfg.question(totalJobs, plan.length, modeText) + "\n\n";
-        for (var m = 0; m < plan.length && m < 10; m++) {
-            msg += shortName(plan[m].pair.target) + "  ->  " + shortName(plan[m].pair.replacement) + "  (" + pluralize(plan[m].jobs.length, "layer") + ")\n";
-        }
-        if (plan.length > 10) msg += "...and " + (plan.length - 10) + " more\n";
-        msg += (cfg.extraText || "") + "\n\n";
         var opts = { rescale: ui.optRescale.value, masks: ui.optMasks.value, effects: ui.optEffects.value };
-        msg += describeLayerWork(plan, opts);
-        if (!confirm(msg)) return;
+        if (cfg.confirmed) {
+            // pairs were already approved in the preview dialog: only stop for serious timing problems
+            var tw = describeTiming(plan);
+            if (tw.indexOf("WARNING") === 0 && !confirm(tw + "Continue anyway?")) return;
+        } else {
+            var modeText = { footage: "footage layers", inside: "layers inside footage precomps", precomp: "precomps and the clip itself" }[mode];
+            var msg = cfg.question(totalJobs, plan.length, modeText) + "\n\n";
+            for (var m = 0; m < plan.length && m < 10; m++) {
+                msg += shortName(plan[m].pair.target) + "  ->  " + shortName(plan[m].pair.replacement) + "  (" + pluralize(plan[m].jobs.length, "layer") + ")\n";
+            }
+            if (plan.length > 10) msg += "...and " + (plan.length - 10) + " more\n";
+            msg += (cfg.extraText || "") + "\n\n";
+            msg += describeLayerWork(plan, opts);
+            if (!confirm(msg)) return;
+        }
 
         var done = 0, failed = [], notes = [];
         app.beginUndoGroup(cfg.undoName);
@@ -1285,12 +1472,25 @@
             return;
         }
 
+        var previewedBack = false;
+        if (ui.optPreview.value) {
+            var chosenBack = confirmPairsDialog(pairs, {
+                title: "Confirm swap back", okLabel: "Swap Back", fromLabel: "Purchased  ", toLabel: "Preview  ",
+                intro: "Untick any clip you don't want to revert. Each purchased clip will go back to the preview on the right."
+            });
+            if (!chosenBack) return;
+            if (!chosenBack.length) { alert("Nothing selected."); return; }
+            pairs = chosenBack;
+            previewedBack = true;
+        }
+
         var mode = getSwapMode(), index = buildLayerIndex(), plan = [];
         for (i = 0; i < pairs.length; i++) {
             plan.push({ pair: pairs[i], jobs: jobsBack(mode, pairs[i].target, pairs[i].replacement, index) });
         }
         executePlan(plan, mode, {
             undoName: "Swap Back to Previews",
+            confirmed: previewedBack,
             question: function (jobs, clips, modeText) {
                 return "Put " + pluralize(jobs, "layer") + " (" + modeText + ") back to the preview for " + pluralize(clips, "purchased clip") + "?";
             },

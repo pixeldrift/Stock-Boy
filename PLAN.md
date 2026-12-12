@@ -1,6 +1,6 @@
 # StockBoy – status & plan
 
-## What exists (`StockBoy.jsx`, v0.6)
+## What exists (`StockBoy.jsx`, v0.7)
 | Step | Status |
 |---|---|
 | 1 Precomp (HD/4K) | Working (untested in AE) |
@@ -86,6 +86,10 @@ Known gaps: effect property names are matched by English display name (other AE 
 
 Swap back (v0.6): "Swap Back to Previews" reverts purchased clips (selected, or everything in the `Purchased` folder) using the same mode radios and rescale/mask/effect options, so a round trip returns scale to its original values. Each swap writes a line `StockBoy preview=<path>` to the purchased item's project comment, so the record survives save/reopen; without one it falls back to filename matching. In precomp mode the layers go back to the footage precomp. Previews no longer in the project are skipped and listed (re-importing them automatically is a possible follow-up). Swap and swap-back share one dry-run/apply path (`executePlan`) and are each a single undo step.
 Duration/timing checks (v0.6, in the dry-run summary and the post-swap notes): purchased clip shorter than the source range the layer plays (accounts for layer start, trim and stretch) is a WARNING with the number of seconds missing; duration differing by more than 10% (different cut or speed); frame-rate mismatch; time remapping on (checked by eye, not computed). Stills are skipped. Clips that are longer are not extended or trimmed automatically.
+
+"Preview results first" (v0.7, checkbox in the swap section, on by default): before any swap or swap-back, a dialog lists every proposed pair as `current clip -> replacement` with a thumbnail, filename, resolution and duration for each side, how it was matched (asset ID or filename), and a checkbox (ticked by default). Five pairs per page, Select All / Select None, Swap (or Swap Back) and Cancel. Only ticked pairs go ahead. Because the dialog is the confirmation, the old text confirmation is skipped; the only remaining prompt is a "clip shorter than the layer needs" warning. Turn the checkbox off to get the old text summary instead.
+Thumbnails come from rendering one frame of each clip in a throwaway 192x108 comp with `CompItem.saveFrameToPng` (newer AE versions only); if that isn't available, or a clip can't be rendered, the row shows "no preview" and everything else still works. Thumbnails are built for the first 30 pairs. The temporary comps are removed and leave one entry in the undo history.
+Untested in AE: the thumbnail rendering and real ScriptUI layout (the paging and checkbox logic was exercised against a mock).
 
 Still to do for swap: per-pair manual override for ambiguous matches, folder-import option (whole folder, not just files), settings memory.
 
